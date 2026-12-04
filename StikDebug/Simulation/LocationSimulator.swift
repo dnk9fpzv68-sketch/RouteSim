@@ -94,30 +94,50 @@ final class LocationSimulator: ObservableObject {
     // revert to the real GPS while the player is paused or at end-of-route.
 
     func startHold(at coordinate: CLLocationCoordinate2D) {
-        stopHold()
-        holdCoordinate = coordinate
-        isHolding = true
+        // All hold state is changed in ONE main-thread block. Previously stopHold()
+        // queued an async block that ran *after* holdCoordinate was set here and
+        // wiped it to nil, so the keep-alive timer never re-sent anything and iOS
+        // fell back to the real GPS.
+        onMain {
+            self.holdTimer?.invalidate()
+            self.holdCoordinate = coordinate
+            self.isHolding = true
 
-        DispatchQueue.main.async {
-            self.holdTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
                 guard let self, let coord = self.holdCoordinate else { return }
-                LocationSimulationCommandQueue.shared.async {
-                    _ = simulate_location(
-                        DeviceConnectionContext.targetIPAddress,
-                        coord.latitude, coord.longitude,
-                        PairingFileStore.prepareURL().path
-                    )
-                }
+                self.sendHold(coord)
             }
+            // .common keeps the timer firing while the user scrolls or drags the map.
+            RunLoop.main.add(timer, forMode: .common)
+            self.holdTimer = timer
         }
+        sendHold(coordinate)
     }
 
     func stopHold() {
-        DispatchQueue.main.async {
+        onMain {
             self.holdTimer?.invalidate()
             self.holdTimer = nil
             self.isHolding = false
             self.holdCoordinate = nil
+        }
+    }
+
+    private func sendHold(_ coordinate: CLLocationCoordinate2D) {
+        LocationSimulationCommandQueue.shared.async {
+            _ = simulate_location(
+                DeviceConnectionContext.targetIPAddress,
+                coordinate.latitude, coordinate.longitude,
+                PairingFileStore.prepareURL().path
+            )
+        }
+    }
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 }

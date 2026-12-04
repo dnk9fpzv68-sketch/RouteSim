@@ -57,7 +57,9 @@ struct PlaybackControlsView: View {
                 Image(systemName: "backward.end.fill")
                     .font(.title3)
             }
-            .disabled(vm.stats.odometer == 0 && !vm.isPlaying)
+            // Also enabled while a position is being held, so the user can
+            // always return to the real location.
+            .disabled(vm.stats.odometer == 0 && !vm.isPlaying && vm.currentCoordinate == nil)
 
             Button {
                 if !vm.isPlaying && vm.stats.odometer == 0 {

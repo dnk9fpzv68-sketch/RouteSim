@@ -101,7 +101,9 @@ final class SimulateViewModel: ObservableObject {
         routedPlaybackCoordinates = []
         placementPhase = .idle
         placementPrompt = nil
-        player.stop()
+        // Keep holding the last simulated position; only the Stop button
+        // returns the device to its real location.
+        player.stopKeepingLocation()
     }
 
     func beginNewRoute(for mode: MovementMode) {
@@ -109,6 +111,14 @@ final class SimulateViewModel: ObservableObject {
         if mode == .standstill {
             placementPhase = .pickingHold
             placementPrompt = "Tap map to set hold location"
+        } else if let here = player.currentCoordinate {
+            // A simulated position is active: the new route starts right there,
+            // so the user only has to pick the destination.
+            let start = Waypoint(coordinate: here, name: "Start")
+            startWaypoint = start
+            waypoints = [start]
+            placementPhase = .pickingEnd
+            placementPrompt = "Starts at your current position – tap map to set destination"
         } else {
             placementPhase = .pickingStart
             placementPrompt = "Tap map to set start"

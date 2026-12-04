@@ -151,6 +151,24 @@ final class RoutePlayer: ObservableObject {
         stats = RouteStats(totalDistance: cumulative.last ?? 0)
     }
 
+    /// Ends the current route but keeps the device at the last simulated position
+    /// (keep-alive hold) instead of clearing it. Used when the user starts a new
+    /// route, so the location does not snap back to the real GPS in between.
+    /// `currentCoordinate` is kept so the next route can start from it.
+    func stopKeepingLocation() {
+        let last = currentCoordinate
+        isPlaying = false
+        stopTick()
+        odometer = 0
+        currentSpeed = 0
+        elapsedTime = 0
+        busStopStartTimes = [:]
+        stats = RouteStats(totalDistance: cumulative.last ?? 0)
+        if let last {
+            simulator.startHold(at: last)
+        }
+    }
+
     func scrub(to progress: Double) {
         let total = cumulative.last ?? 0
         guard total > 0 else { return }
