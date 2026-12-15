@@ -457,8 +457,10 @@ enum DriveSettingsStore {
 
     static var targetKmh: Double {
         get {
-            let value = UserDefaults.standard.double(forKey: targetKmhKey)
-            return value > 0 ? value : 50
+            // 0 km/h is a valid choice (stand still), so only fall back to 50
+            // when nothing has been saved yet.
+            guard UserDefaults.standard.object(forKey: targetKmhKey) != nil else { return 50 }
+            return min(max(UserDefaults.standard.double(forKey: targetKmhKey), 0), 220)
         }
         set { UserDefaults.standard.set(newValue, forKey: targetKmhKey) }
     }

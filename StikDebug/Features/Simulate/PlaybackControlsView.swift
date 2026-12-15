@@ -30,7 +30,7 @@ struct PlaybackControlsView: View {
                 Image(systemName: "car.fill")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Slider(value: $vm.driveTargetKmh, in: 20...130, step: 5)
+                Slider(value: $vm.driveTargetKmh, in: 0...220, step: 5)
                 Text("\(Int(vm.driveTargetKmh)) km/h")
                     .font(.caption.monospacedDigit().bold())
                     .frame(width: 64, alignment: .trailing)

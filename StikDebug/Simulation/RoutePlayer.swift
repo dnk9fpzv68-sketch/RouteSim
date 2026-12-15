@@ -398,7 +398,7 @@ final class RoutePlayer: ObservableObject {
         var target = baseTarget(forSegment: segment)
         // Plan with less than full braking so the car can always follow the curve.
         let planBrake = max(profile.braking * 0.7, 0.3)
-        let horizon = min(800, speedCeiling * speedCeiling / (2 * planBrake) + 60)
+        let horizon = min(1500, speedCeiling * speedCeiling / (2 * planBrake) + 60)
 
         var j = segment + 1
         while j < cumulative.count - 1 {
