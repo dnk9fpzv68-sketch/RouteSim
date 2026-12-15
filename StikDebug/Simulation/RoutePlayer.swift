@@ -7,12 +7,17 @@ import Combine
 struct RouteStats {
     var speedMps: Double = 0
     var speedMph: Double { speedMps * 2.23694 }
+    var speedKmh: Double { speedMps * 3.6 }
     var course: CLLocationDirection = 0
     var odometer: CLLocationDistance = 0
     var totalDistance: CLLocationDistance = 0
     var elapsed: TimeInterval = 0
     var progress: Double = 0        // 0–1
     var eta: TimeInterval = 0       // seconds remaining at current speed
+    /// Seconds left while waiting at a red light or stop sign (0 = not waiting).
+    var waitRemaining: TimeInterval = 0
+    /// What the car is waiting at, if anything.
+    var waitingAt: TrafficControlKind?
 }
 
 // MARK: - RoutePlayer
@@ -23,6 +28,14 @@ struct RouteStats {
 // Speed and course are NOT sent to the device (the FFI only accepts lat/lon).
 // They are computed here for the HUD and to drive the dynamics model — CoreLocation
 // derives speed/course from the rate of change between successive injected fixes.
+//
+// Driving model:
+//   • The user picks a target speed (cruiseSpeedOverride), optionally capped by
+//     OSM speed limits.
+//   • The car looks ahead and brakes smoothly *before* slower sections, sharp
+//     turns, red lights and stop signs, instead of only once it is inside them.
+//   • Red lights / stop signs: the car stops exactly at the line, waits, and
+//     pulls away again (TrafficStops).
 
 @MainActor
 final class RoutePlayer: ObservableObject {
@@ -34,6 +47,14 @@ final class RoutePlayer: ObservableObject {
     var loop: Bool = false
     var onRouteFinished: (() -> Void)?
 
+    // MARK: - Driving settings (can be changed while playing)
+    /// Target speed chosen by the user (m/s). nil = use the profile's cruise speed.
+    var cruiseSpeedOverride: CLLocationSpeed?
+    /// Stay at or below the road's speed limit (from OpenStreetMap).
+    var followSpeedLimits: Bool = true
+    /// Stop at red traffic lights and stop signs (Drive only).
+    var stopAtTrafficControls: Bool = true
+
     // MARK: - State
     @Published private(set) var isPlaying = false
     @Published private(set) var isPreparing = false
@@ -41,13 +62,21 @@ final class RoutePlayer: ObservableObject {
     @Published private(set) var currentCoordinate: CLLocationCoordinate2D?
     @Published private(set) var prepareError: String?
 
+    /// True when a route is paused somewhere in the middle and can simply continue.
+    var canResume: Bool {
+        let total = cumulative.last ?? 0
+        return !densified.isEmpty && odometer > 0 && odometer < total
+    }
+
     // MARK: - Tick configuration
     private let tickInterval: TimeInterval = 1.0
 
     // MARK: - Prepared route data
     private var densified: [CLLocationCoordinate2D] = []
     private var cumulative: [CLLocationDistance] = []
-    private var segmentSpeeds: [CLLocationSpeed] = []   // one per densified segment
+    private var roadLimits: [CLLocationSpeed?] = []     // one per densified segment (OSM)
+    private var turnFactors: [Double] = []              // one per densified segment, 0–1
+    private var trafficStops: [TrafficStop] = []
     private var busAnchors: [BusStopAnchor] = []
     private var busStopStartTimes: [Int: TimeInterval] = [:]
 
@@ -55,10 +84,10 @@ final class RoutePlayer: ObservableObject {
     private var odometer: CLLocationDistance = 0
     private var currentSpeed: CLLocationSpeed = 0
     private var elapsedTime: TimeInterval = 0
+    private var waitRemaining: TimeInterval = 0
+    private var waitingStopIndex: Int?
+    private var jitterState: Double = 0
     private var tickSource: DispatchSourceTimer?
-
-    // MARK: - OSM speed limit cache (keyed by route hash)
-    private var osmSpeedCache: [String: [CLLocationSpeed]] = [:]
 
     private let simulator = LocationSimulator.shared
 
@@ -72,43 +101,44 @@ final class RoutePlayer: ObservableObject {
         let densified = RouteGeometry.densify(waypoints, maxStepMeters: maxStepMeters())
         let cumulative = RouteGeometry.cumulativeDistances(densified)
         let total = cumulative.last ?? 0
+        let segmentCount = max(1, densified.count - 1)
 
-        var speeds: [CLLocationSpeed]
+        var limits = [CLLocationSpeed?](repeating: nil, count: segmentCount)
+        var controls: [TrafficControlNode] = []
         if profile.useRoadSpeedLimits {
-            speeds = await fetchOSMSpeeds(for: densified, fallback: profile.cruiseSpeed)
-        } else {
-            speeds = [CLLocationSpeed](repeating: profile.cruiseSpeed, count: max(1, densified.count - 1))
+            let osm = await OSMRoadData.fetch(for: densified, includeTrafficControls: profile.mode == .drive)
+            if osm.limits.count == segmentCount {
+                limits = osm.limits
+            }
+            controls = osm.controls
         }
 
-        // Pre-compute turn-aware target speeds: reduce at upcoming sharp turns
-        for i in 0..<speeds.count {
+        // Turn slowdown as a factor, so the target speed can change while playing.
+        var factors = [Double](repeating: 1, count: segmentCount)
+        for i in 0..<segmentCount {
             let angle = RouteGeometry.turnAngle(at: i + 1, coords: densified)
-            speeds[i] = DrivingDynamics.turnTargetSpeed(
-                baseCruise: speeds[i],
+            factors[i] = DrivingDynamics.turnTargetSpeed(
+                baseCruise: 1,
                 upcomingTurnAngle: angle,
                 factor: profile.turnSlowdownFactor
             )
-            if profile.mode == .drive {
-                speeds[i] = max(speeds[i], DrivingDynamics.minimumDrivingSpeedMps)
-            }
         }
 
-        var anchors: [BusStopAnchor] = []
-        // Bus anchors will be populated when RouteStore provides RouteStop data.
-        // For now the player supports pure waypoint routes; stops injected separately.
+        let stops = TrafficStops.build(from: controls, coords: densified, cumulative: cumulative)
 
-        await MainActor.run {
-            self.densified   = densified
-            self.cumulative  = cumulative
-            self.segmentSpeeds = speeds
-            self.busAnchors  = anchors
-            self.odometer    = 0
-            self.currentSpeed = 0
-            self.elapsedTime = 0
-            self.busStopStartTimes = [:]
-            self.stats = RouteStats(totalDistance: total)
-            self.isPreparing = false
-        }
+        self.densified = densified
+        self.cumulative = cumulative
+        self.roadLimits = limits
+        self.turnFactors = factors
+        self.trafficStops = stops
+        self.busAnchors = []
+        self.odometer = 0
+        self.currentSpeed = 0
+        self.elapsedTime = 0
+        self.busStopStartTimes = [:]
+        self.resetWaiting()
+        self.stats = RouteStats(totalDistance: total)
+        self.isPreparing = false
     }
 
     // MARK: - Playback controls
@@ -147,6 +177,8 @@ final class RoutePlayer: ObservableObject {
         currentSpeed = 0
         elapsedTime = 0
         busStopStartTimes = [:]
+        resetWaiting()
+        TrafficStops.reroll(&trafficStops)
         currentCoordinate = nil
         stats = RouteStats(totalDistance: cumulative.last ?? 0)
     }
@@ -163,6 +195,8 @@ final class RoutePlayer: ObservableObject {
         currentSpeed = 0
         elapsedTime = 0
         busStopStartTimes = [:]
+        resetWaiting()
+        TrafficStops.reroll(&trafficStops)
         stats = RouteStats(totalDistance: cumulative.last ?? 0)
         if let last {
             simulator.startHold(at: last)
@@ -173,6 +207,11 @@ final class RoutePlayer: ObservableObject {
         let total = cumulative.last ?? 0
         guard total > 0 else { return }
         odometer = min(max(progress, 0), 1) * total
+        resetWaiting()
+        // Stops behind the new position count as passed, the ones ahead are live again.
+        for i in trafficStops.indices {
+            trafficStops[i].handled = trafficStops[i].odometer < odometer
+        }
         let (coord, bearing) = RouteGeometry.position(
             at: odometer, coords: densified, cumulative: cumulative)
         currentCoordinate = coord
@@ -216,6 +255,21 @@ final class RoutePlayer: ObservableObject {
         let scaledDt = tickInterval * speedMultiplier
         elapsedTime += tickInterval
 
+        // Waiting at a red light / stop sign: stand still, keep sending the position.
+        if waitRemaining > 0 {
+            waitRemaining -= scaledDt
+            currentSpeed = 0
+            if waitRemaining <= 0 {
+                waitRemaining = 0
+                if let idx = waitingStopIndex, trafficStops.indices.contains(idx) {
+                    trafficStops[idx].handled = true
+                }
+                waitingStopIndex = nil
+            }
+            sendPosition(speed: 0)
+            return
+        }
+
         // Bus dwell check
         var dwelling = false
         if profile.mode == .bus, !busAnchors.isEmpty {
@@ -228,25 +282,45 @@ final class RoutePlayer: ObservableObject {
             dwelling = result.isDwelling
         }
 
-        // Target speed for this segment
-        let segIndex = min(segmentIndex(at: odometer), segmentSpeeds.count - 1)
-        let rawTarget = segIndex >= 0 ? segmentSpeeds[segIndex] : profile.cruiseSpeed
-        let targetSpeed: CLLocationSpeed = dwelling ? 0 : min(rawTarget, profile.maxSpeed)
+        // Target speed: look ahead and brake early for slower sections and stops.
+        let segIndex = segmentIndex(at: odometer)
+        let nextStop = nextStopIndex()
+        let targetSpeed: CLLocationSpeed = dwelling ? 0 : plannedTarget(segment: segIndex, nextStop: nextStop)
 
-        // Ramp speed
+        // Ramp speed (accelerating gets gentler at higher speeds, like a real car)
+        let accel = currentSpeed > 14 ? profile.acceleration * 0.6 : profile.acceleration
         currentSpeed = DrivingDynamics.nextSpeed(
             current: currentSpeed,
             target: targetSpeed,
-            acceleration: profile.acceleration,
+            acceleration: accel,
             braking: profile.braking,
             dt: scaledDt
         )
-        currentSpeed = DrivingDynamics.applyJitter(speed: currentSpeed, jitter: profile.speedJitter)
+
+        // Smooth, slowly drifting speed variation instead of per-second noise.
+        jitterState = jitterState * 0.85 + Double.random(in: -1...1) * 0.15
+        var moveSpeed = currentSpeed
+        if targetSpeed > 0.5, currentSpeed > 0.5 {
+            moveSpeed = max(0, currentSpeed * (1 + profile.speedJitter * 3 * jitterState))
+        }
 
         // Advance odometer (paused at dwell = don't move)
-        if !dwelling {
-            odometer += currentSpeed * scaledDt
+        let advance = dwelling ? 0 : moveSpeed * scaledDt
+
+        // Arrive at a red light / stop sign: stop exactly at the line.
+        if let idx = nextStop {
+            let distanceToStop = trafficStops[idx].odometer - odometer
+            if distanceToStop <= advance + 0.5 {
+                odometer = trafficStops[idx].odometer
+                currentSpeed = 0
+                waitRemaining = trafficStops[idx].wait
+                waitingStopIndex = idx
+                sendPosition(speed: 0)
+                return
+            }
         }
+
+        odometer += advance
 
         // End of route
         if odometer >= total {
@@ -254,13 +328,15 @@ final class RoutePlayer: ObservableObject {
             let (coord, bearing) = RouteGeometry.position(
                 at: odometer, coords: densified, cumulative: cumulative)
             currentCoordinate = coord
-            updateStats(speed: currentSpeed, bearing: bearing)
+            updateStats(speed: moveSpeed, bearing: bearing)
             Task { _ = await simulator.setLocation(coord) }
 
             if loop {
                 odometer = 0
                 currentSpeed = 0
                 busStopStartTimes = [:]
+                resetWaiting()
+                TrafficStops.reroll(&trafficStops)
             } else {
                 isPlaying = false
                 stopTick()
@@ -270,11 +346,84 @@ final class RoutePlayer: ObservableObject {
             return
         }
 
+        sendPosition(speed: moveSpeed)
+    }
+
+    private func sendPosition(speed: CLLocationSpeed) {
         let (coord, bearing) = RouteGeometry.position(
             at: odometer, coords: densified, cumulative: cumulative)
         currentCoordinate = coord
-        updateStats(speed: currentSpeed, bearing: bearing)
+        updateStats(speed: speed, bearing: bearing)
         Task { _ = await simulator.setLocation(coord) }
+    }
+
+    private func resetWaiting() {
+        waitRemaining = 0
+        waitingStopIndex = nil
+    }
+
+    // MARK: - Speed planning
+
+    private var userCruise: CLLocationSpeed {
+        cruiseSpeedOverride ?? profile.cruiseSpeed
+    }
+
+    private var speedCeiling: CLLocationSpeed {
+        max(profile.maxSpeed, userCruise * 1.1)
+    }
+
+    /// Speed the car wants on segment `i`, ignoring what comes later.
+    private func baseTarget(forSegment i: Int) -> CLLocationSpeed {
+        var v = userCruise
+        let limit: CLLocationSpeed? = roadLimits.indices.contains(i) ? roadLimits[i] : nil
+        if let limit {
+            if cruiseSpeedOverride == nil {
+                v = limit                       // original behaviour: follow the road
+            } else if followSpeedLimits {
+                v = min(v, limit)               // user speed, but never above the limit
+            }
+        }
+        if turnFactors.indices.contains(i) {
+            v *= turnFactors[i]
+        }
+        if profile.mode == .drive {
+            // Keep Life360's "driving" detection happy while cruising and turning.
+            v = max(v, min(userCruise, DrivingDynamics.minimumDrivingSpeedMps))
+        }
+        return min(v, speedCeiling)
+    }
+
+    /// Target speed now, braking early enough for anything slower ahead.
+    private func plannedTarget(segment: Int, nextStop: Int?) -> CLLocationSpeed {
+        var target = baseTarget(forSegment: segment)
+        // Plan with less than full braking so the car can always follow the curve.
+        let planBrake = max(profile.braking * 0.7, 0.3)
+        let horizon = min(800, speedCeiling * speedCeiling / (2 * planBrake) + 60)
+
+        var j = segment + 1
+        while j < cumulative.count - 1 {
+            let distance = cumulative[j] - odometer
+            if distance > horizon { break }
+            let v = baseTarget(forSegment: j)
+            target = min(target, (v * v + 2 * planBrake * max(distance, 0)).squareRoot())
+            j += 1
+        }
+
+        if let idx = nextStop {
+            let distance = trafficStops[idx].odometer - odometer
+            if distance <= horizon {
+                target = min(target, (2 * planBrake * max(distance - 1, 0)).squareRoot())
+            }
+        }
+        return max(target, 0)
+    }
+
+    /// Next red light / stop sign ahead that the car has to stop at.
+    private func nextStopIndex() -> Int? {
+        guard stopAtTrafficControls, profile.mode == .drive else { return nil }
+        return trafficStops.firstIndex { stop in
+            stop.willStop && !stop.handled && stop.odometer >= odometer - 0.5
+        }
     }
 
     private func updateStats(speed: CLLocationSpeed, bearing: CLLocationDirection) {
@@ -283,6 +432,11 @@ final class RoutePlayer: ObservableObject {
         let remaining = total - odometer
         let eta = speed > 0 ? remaining / (speed * speedMultiplier) : 0
 
+        var waitingAt: TrafficControlKind?
+        if waitRemaining > 0, let idx = waitingStopIndex, trafficStops.indices.contains(idx) {
+            waitingAt = trafficStops[idx].kind
+        }
+
         stats = RouteStats(
             speedMps: speed,
             course: bearing,
@@ -290,7 +444,9 @@ final class RoutePlayer: ObservableObject {
             totalDistance: total,
             elapsed: elapsedTime,
             progress: prog,
-            eta: eta
+            eta: eta,
+            waitRemaining: max(waitRemaining, 0),
+            waitingAt: waitingAt
         )
     }
 
@@ -306,80 +462,171 @@ final class RoutePlayer: ObservableObject {
 
     private func maxStepMeters() -> CLLocationDistance {
         // At 1 Hz, max step = max speed in m/s (no teleport jumps)
-        return profile.maxSpeed * tickInterval
+        return max(profile.maxSpeed * tickInterval, 1)
+    }
+}
+
+// MARK: - OpenStreetMap road data (speed limits, traffic lights, stop signs)
+
+private enum OSMRoadData {
+
+    struct Result {
+        var limits: [CLLocationSpeed?]
+        var controls: [TrafficControlNode]
     }
 
-    // MARK: - OSM speed limit prefetch
+    /// Ways further than this from a segment don't set its speed limit.
+    static let maxWayDistance: CLLocationDistance = 25
 
-    private func fetchOSMSpeeds(
+    static func fetch(
         for coords: [CLLocationCoordinate2D],
-        fallback: CLLocationSpeed
-    ) async -> [CLLocationSpeed] {
-        guard coords.count >= 2 else { return [fallback] }
-        let count = coords.count - 1
-        let fallbacks = [CLLocationSpeed](repeating: fallback, count: count)
-
-        // Use OSM Overpass API (same approach as original MapSelectionView)
-        guard let query = overpassQuery(for: coords) else { return fallbacks }
-        guard let url = URL(string: "https://overpass-api.de/api/interpreter") else { return fallbacks }
+        includeTrafficControls: Bool
+    ) async -> Result {
+        let count = max(1, coords.count - 1)
+        let empty = Result(limits: [CLLocationSpeed?](repeating: nil, count: count), controls: [])
+        guard coords.count >= 2,
+              let query = overpassQuery(for: coords, includeTrafficControls: includeTrafficControls),
+              let url = URL(string: "https://overpass-api.de/api/interpreter") else { return empty }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = Data(query.utf8)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 20
 
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let elements = json["elements"] as? [[String: Any]] else {
-            return fallbacks
-        }
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return empty }
 
-        let ways = elements.compactMap { el -> (geometry: [CLLocationCoordinate2D], speed: CLLocationSpeed)? in
-            guard let tags = el["tags"] as? [String: String],
-                  let rawSpeed = tags["maxspeed"] ?? tags["maxspeed:forward"],
+        // Parsing and matching can take a moment on long routes: keep it off the main thread.
+        return await Task.detached(priority: .userInitiated) {
+            OSMRoadData.parse(data: data, coords: coords) ?? empty
+        }.value
+    }
+
+    private static func parse(data: Data, coords: [CLLocationCoordinate2D]) -> Result? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let elements = json["elements"] as? [[String: Any]] else { return nil }
+
+        var ways: [(points: [CLLocationCoordinate2D], speed: CLLocationSpeed)] = []
+        var controls: [TrafficControlNode] = []
+
+        for el in elements {
+            guard let tags = el["tags"] as? [String: String] else { continue }
+            let type = el["type"] as? String
+
+            if type == "node" {
+                guard let lat = el["lat"] as? Double, let lon = el["lon"] as? Double else { continue }
+                let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                switch tags["highway"] {
+                case "traffic_signals": controls.append(TrafficControlNode(coordinate: coord, kind: .signal))
+                case "stop":            controls.append(TrafficControlNode(coordinate: coord, kind: .stopSign))
+                default: break
+                }
+                continue
+            }
+
+            guard let rawSpeed = tags["maxspeed"] ?? tags["maxspeed:forward"],
                   let speed = parseOSMSpeed(rawSpeed),
-                  let geom = el["geometry"] as? [[String: Double]] else { return nil }
+                  let geom = el["geometry"] as? [[String: Double]] else { continue }
             let pts = geom.compactMap { d -> CLLocationCoordinate2D? in
                 guard let lat = d["lat"], let lon = d["lon"] else { return nil }
                 return CLLocationCoordinate2D(latitude: lat, longitude: lon)
             }
-            return (pts, speed)
+            if !pts.isEmpty { ways.append((pts, speed)) }
         }
 
-        var speeds = fallbacks
-        for i in 0..<count {
-            let mid = RouteGeometry.interpolate(from: coords[i], to: coords[i+1], fraction: 0.5)
-            if let best = ways.min(by: {
-                RouteGeometry.distance(from: $0.geometry.first ?? mid, to: mid) <
-                RouteGeometry.distance(from: $1.geometry.first ?? mid, to: mid)
-            }) {
-                speeds[i] = best.speed
-            }
-        }
-        return speeds
+        return Result(limits: matchLimits(ways: ways, coords: coords), controls: controls)
     }
 
-    private func overpassQuery(for coords: [CLLocationCoordinate2D]) -> String? {
+    /// For each route segment, the speed limit of the closest way (via a coarse grid).
+    private static func matchLimits(
+        ways: [(points: [CLLocationCoordinate2D], speed: CLLocationSpeed)],
+        coords: [CLLocationCoordinate2D]
+    ) -> [CLLocationSpeed?] {
+        let count = max(1, coords.count - 1)
+        var limits = [CLLocationSpeed?](repeating: nil, count: count)
+        guard !ways.isEmpty, coords.count >= 2 else { return limits }
+
+        let refLat = coords[0].latitude * .pi / 180
+        let mPerLat = 110_540.0
+        let mPerLon = 111_320.0 * cos(refLat)
+        let cell = 50.0   // metres
+
+        struct Key: Hashable { let x: Int; let y: Int }
+        func key(_ c: CLLocationCoordinate2D) -> Key {
+            Key(x: Int((c.longitude * mPerLon / cell).rounded(.down)),
+                y: Int((c.latitude * mPerLat / cell).rounded(.down)))
+        }
+
+        var grid: [Key: [(way: Int, point: CLLocationCoordinate2D)]] = [:]
+        for (w, way) in ways.enumerated() {
+            // Fill in points along long way segments so nearby cells see them.
+            for (a, b) in zip(way.points, way.points.dropFirst()) {
+                let dx = (b.longitude - a.longitude) * mPerLon
+                let dy = (b.latitude - a.latitude) * mPerLat
+                let steps = max(1, Int((dx * dx + dy * dy).squareRoot() / 20))
+                for s in 0..<steps {
+                    let p = RouteGeometry.interpolate(from: a, to: b, fraction: Double(s) / Double(steps))
+                    grid[key(p), default: []].append((w, p))
+                }
+            }
+            if let last = way.points.last {
+                grid[key(last), default: []].append((w, last))
+            }
+        }
+
+        for i in 0..<count {
+            let mid = RouteGeometry.interpolate(from: coords[i], to: coords[i + 1], fraction: 0.5)
+            let k = key(mid)
+            var best: (dist: Double, speed: CLLocationSpeed)?
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    guard let bucket = grid[Key(x: k.x + dx, y: k.y + dy)] else { continue }
+                    for entry in bucket {
+                        let ex = (entry.point.longitude - mid.longitude) * mPerLon
+                        let ey = (entry.point.latitude - mid.latitude) * mPerLat
+                        let d = (ex * ex + ey * ey).squareRoot()
+                        if d < (best?.dist ?? .greatestFiniteMagnitude) {
+                            best = (d, ways[entry.way].speed)
+                        }
+                    }
+                }
+            }
+            if let best, best.dist <= maxWayDistance {
+                limits[i] = best.speed
+            }
+        }
+        return limits
+    }
+
+    private static func overpassQuery(
+        for coords: [CLLocationCoordinate2D],
+        includeTrafficControls: Bool
+    ) -> String? {
         let lats = coords.map(\.latitude)
         let lons = coords.map(\.longitude)
         guard let minLat = lats.min(), let maxLat = lats.max(),
               let minLon = lons.min(), let maxLon = lons.max() else { return nil }
         let pad = 0.002
         let bbox = "\(minLat - pad),\(minLon - pad),\(maxLat + pad),\(maxLon + pad)"
+        let controls = includeTrafficControls ? """
+          node(\(bbox))[highway=traffic_signals];
+          node(\(bbox))[highway=stop];
+        """ : ""
         return """
-        [out:json][timeout:15];
+        [out:json][timeout:20];
         (
           way(\(bbox))[highway][maxspeed];
           way(\(bbox))[highway]["maxspeed:forward"];
+        \(controls)
         );
         out geom;
         """
     }
 
-    private func parseOSMSpeed(_ raw: String) -> CLLocationSpeed? {
+    private static func parseOSMSpeed(_ raw: String) -> CLLocationSpeed? {
         if let kmh = Double(raw) { return kmh / 3.6 }
         if raw.hasSuffix(" mph"), let mph = Double(raw.dropLast(4)) { return mph * 0.44704 }
         let known: [String: CLLocationSpeed] = [
+            "DE:urban": 50/3.6, "DE:rural": 100/3.6, "DE:zone30": 30/3.6,
             "RU:urban": 60/3.6, "RU:rural": 90/3.6,
             "US:urban": 25*0.44704, "US:rural": 55*0.44704,
         ]

@@ -22,6 +22,26 @@ final class SimulateViewModel: ObservableObject {
     @Published var customSpeedMph: Double = 30
     @Published var speedMultiplier: Double = 1.0
     @Published var loopEnabled: Bool = false
+
+    // MARK: - Drive settings (saved between app starts, applied live while driving)
+    @Published var driveTargetKmh: Double = DriveSettingsStore.targetKmh {
+        didSet {
+            DriveSettingsStore.targetKmh = driveTargetKmh
+            applyDriveSettings()
+        }
+    }
+    @Published var followSpeedLimits: Bool = DriveSettingsStore.followSpeedLimits {
+        didSet {
+            DriveSettingsStore.followSpeedLimits = followSpeedLimits
+            applyDriveSettings()
+        }
+    }
+    @Published var stopAtTrafficLights: Bool = DriveSettingsStore.stopAtTrafficLights {
+        didSet {
+            DriveSettingsStore.stopAtTrafficLights = stopAtTrafficLights
+            applyDriveSettings()
+        }
+    }
     @Published var mapPosition: MapCameraPosition = .automatic
 
     @Published var placementPhase: RoutePlacementPhase = .idle
@@ -221,8 +241,16 @@ final class SimulateViewModel: ObservableObject {
         player.profile = profile
         player.speedMultiplier = speedMultiplier
         player.loop = loopEnabled
+        applyDriveSettings()
 
         await player.prepare()
+    }
+
+    /// Pushes the Drive settings to the player. Safe to call while driving.
+    func applyDriveSettings() {
+        player.cruiseSpeedOverride = selectedMode == .drive ? driveTargetKmh / 3.6 : nil
+        player.followSpeedLimits = followSpeedLimits
+        player.stopAtTrafficControls = stopAtTrafficLights
     }
 
     func playPause() {
@@ -244,6 +272,17 @@ final class SimulateViewModel: ObservableObject {
         }
 
         guard placementPhase == .ready else { return }
+
+        // Paused in the middle of a route: continue from there instead of
+        // starting the whole route again.
+        if player.canResume {
+            player.speedMultiplier = speedMultiplier
+            player.loop = loopEnabled
+            applyDriveSettings()
+            player.play()
+            return
+        }
+
         Task {
             await prepare()
             player.play()
@@ -406,5 +445,31 @@ final class SimulateViewModel: ObservableObject {
         )
         polyline.getCoordinates(&coords, range: NSRange(location: 0, length: polyline.pointCount))
         return coords
+    }
+}
+
+// MARK: - Saved Drive settings
+
+enum DriveSettingsStore {
+    private static let targetKmhKey = "routesim.drive.targetKmh"
+    private static let followLimitsKey = "routesim.drive.followSpeedLimits"
+    private static let stopAtLightsKey = "routesim.drive.stopAtTrafficLights"
+
+    static var targetKmh: Double {
+        get {
+            let value = UserDefaults.standard.double(forKey: targetKmhKey)
+            return value > 0 ? value : 50
+        }
+        set { UserDefaults.standard.set(newValue, forKey: targetKmhKey) }
+    }
+
+    static var followSpeedLimits: Bool {
+        get { UserDefaults.standard.object(forKey: followLimitsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: followLimitsKey) }
+    }
+
+    static var stopAtTrafficLights: Bool {
+        get { UserDefaults.standard.object(forKey: stopAtLightsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: stopAtLightsKey) }
     }
 }

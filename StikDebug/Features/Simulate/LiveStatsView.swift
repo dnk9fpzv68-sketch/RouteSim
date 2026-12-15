@@ -6,16 +6,24 @@ struct LiveStatsView: View {
     var body: some View {
         HStack(spacing: 0) {
             statCell(
-                value: String(format: "%.1f", stats.speedMph),
-                unit: "mph",
+                value: String(format: "%.0f", stats.speedKmh),
+                unit: "km/h",
                 icon: "speedometer"
             )
             Divider().frame(height: 32)
-            statCell(
-                value: String(format: "%.0f°", stats.course),
-                unit: "course",
-                icon: "arrow.up.circle"
-            )
+            if let waitingAt = stats.waitingAt, stats.waitRemaining > 0 {
+                statCell(
+                    value: String(format: "%.0fs", stats.waitRemaining.rounded(.up)),
+                    unit: waitingAt == .signal ? "red light" : "stop sign",
+                    icon: "exclamationmark.octagon"
+                )
+            } else {
+                statCell(
+                    value: String(format: "%.0f°", stats.course),
+                    unit: "course",
+                    icon: "arrow.up.circle"
+                )
+            }
             Divider().frame(height: 32)
             statCell(
                 value: formatDistance(stats.odometer),

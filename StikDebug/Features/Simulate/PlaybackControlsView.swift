@@ -14,8 +14,45 @@ struct PlaybackControlsView: View {
             if vm.selectedMode != .standstill {
                 optionsRow
             }
+
+            if vm.selectedMode == .drive {
+                driveOptions
+            }
         }
         .padding(12)
+    }
+
+    // MARK: - Drive options (target speed, traffic lights, speed limits)
+
+    private var driveOptions: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "car.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Slider(value: $vm.driveTargetKmh, in: 20...130, step: 5)
+                Text("\(Int(vm.driveTargetKmh)) km/h")
+                    .font(.caption.monospacedDigit().bold())
+                    .frame(width: 64, alignment: .trailing)
+            }
+
+            HStack(spacing: 8) {
+                Toggle(isOn: $vm.stopAtTrafficLights) {
+                    Label("Traffic lights", systemImage: "exclamationmark.octagon")
+                        .font(.caption)
+                }
+                .toggleStyle(.button)
+
+                Toggle(isOn: $vm.followSpeedLimits) {
+                    Label("Speed limits", systemImage: "speedometer")
+                        .font(.caption)
+                }
+                .toggleStyle(.button)
+
+                Spacer(minLength: 0)
+            }
+            .controlSize(.small)
+        }
     }
 
     private var showProgressRow: Bool {
