@@ -7,6 +7,11 @@ import CoreLocation
 // the player knows at which odometer distance it sits. When the route is
 // prepared, every light is randomly red or green; a red light or a stop sign
 // makes the car brake smoothly, wait, and pull away again.
+//
+// Queues (Rückstau): at a red light there can be cars in front. The car then
+// stops some metres before the line, pulls away a little later when it turns
+// green, and with a long queue sometimes only gets through on the next green.
+// How often lights are red and how long queues get comes from TrafficSettingsStore.
 
 enum TrafficControlKind {
     case signal
@@ -28,6 +33,13 @@ struct TrafficStop {
     var wait: TimeInterval
     /// Already passed or already waited at.
     var handled: Bool = false
+    /// Cars waiting in front of us: we stop this many metres before the line.
+    var queueOffset: CLLocationDistance = 0
+    /// Long queue: after the first green we only roll up to the line and wait again.
+    var secondRed: Bool = false
+
+    /// Where the car actually stops (the line, or the end of the queue).
+    var stopPoint: CLLocationDistance { odometer - queueOffset }
 }
 
 enum TrafficStops {
@@ -39,8 +51,13 @@ enum TrafficStops {
     /// No stops right at the start or the end of the route.
     static let edgeMargin: CLLocationDistance = 25
 
-    static let redLightChance = 0.5
     static let redLightWait: ClosedRange<TimeInterval> = 10...45
+    /// Space one waiting car takes up (car + gap).
+    static let carLength: CLLocationDistance = 7
+    /// Most cars that can be queued in front of us.
+    static let maxQueuedCars = 9
+    /// Each car in front pulls away a moment before we can.
+    static let pullAwayDelayPerCar: TimeInterval = 1.2
     static let stopSignWait: ClosedRange<TimeInterval> = 1.5...4
 
     // MARK: - Build
@@ -72,30 +89,76 @@ enum TrafficStops {
             merged.append(item)
         }
 
-        return merged.map { item in
-            var stop = TrafficStop(odometer: item.odometer, kind: item.kind, willStop: false, wait: 0)
-            randomize(&stop)
-            return stop
+        var stops = merged.map { item in
+            TrafficStop(odometer: item.odometer, kind: item.kind, willStop: false, wait: 0)
         }
+        for i in stops.indices {
+            randomize(&stops, at: i)
+        }
+        return stops
     }
 
     /// New red/green decisions, e.g. when a looped route starts again.
     static func reroll(_ stops: inout [TrafficStop]) {
         for i in stops.indices {
             stops[i].handled = false
-            randomize(&stops[i])
+            randomize(&stops, at: i)
         }
     }
 
-    private static func randomize(_ stop: inout TrafficStop) {
+    /// New red/green decisions for the stops still ahead, after the traffic
+    /// settings were changed while driving. Stops closer than `from` (the car
+    /// is already braking for them) and the `keep` stop (the light the car is
+    /// waiting at right now) are left alone.
+    static func rerollAhead(_ stops: inout [TrafficStop], from: CLLocationDistance, keep: Int?) {
+        for i in stops.indices where !stops[i].handled && i != keep && stops[i].odometer > from {
+            randomize(&stops, at: i)
+        }
+    }
+
+    private static func randomize(_ stops: inout [TrafficStop], at i: Int) {
+        var stop = stops[i]
+        stop.queueOffset = 0
+        stop.secondRed = false
+
         switch stop.kind {
         case .signal:
-            stop.willStop = Double.random(in: 0..<1) < redLightChance
+            stop.willStop = Double.random(in: 0..<1) < TrafficSettingsStore.effectiveRedLightChance
             stop.wait = stop.willStop ? TimeInterval.random(in: redLightWait) : 0
+
+            let queue = TrafficSettingsStore.effectiveQueues
+            if stop.willStop, queue > 0, Double.random(in: 0..<1) < 0.3 + 0.6 * queue {
+                // Cars in front: 1 … up to 9 depending on the slider.
+                let most = max(1, Int((Double(maxQueuedCars) * queue).rounded()))
+                var cars = Int.random(in: 1...most)
+
+                // Don't let the queue reach back past the previous stop or the route start.
+                let previous = i > 0 ? stops[i - 1].odometer : 0
+                let room = max(0, stop.odometer - previous - edgeMargin)
+                cars = min(cars, Int(room / carLength))
+
+                if cars > 0 {
+                    stop.queueOffset = Double(cars) * carLength
+                    stop.wait += Double(cars) * pullAwayDelayPerCar
+                    // Long queue: sometimes we don't make it on the first green.
+                    if cars >= 4 {
+                        stop.secondRed = Double.random(in: 0..<1) < 0.15 + 0.35 * queue
+                    }
+                }
+            }
         case .stopSign:
             stop.willStop = true
             stop.wait = TimeInterval.random(in: stopSignWait)
         }
+        stops[i] = stop
+    }
+
+    /// The light turned green while we were stuck in a long queue: roll up to
+    /// the line and wait for the next green there.
+    static func startSecondRed(_ stop: inout TrafficStop) {
+        stop.queueOffset = 0
+        stop.secondRed = false
+        stop.wait = TimeInterval.random(in: redLightWait)
     }
 
     // MARK: - Geometry

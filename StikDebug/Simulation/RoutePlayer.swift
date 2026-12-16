@@ -18,6 +18,10 @@ struct RouteStats {
     var waitRemaining: TimeInterval = 0
     /// What the car is waiting at, if anything.
     var waitingAt: TrafficControlKind?
+    /// Stuck in a (random) traffic jam right now.
+    var inTrafficJam: Bool = false
+    /// Seconds until the jam clears.
+    var jamRemaining: TimeInterval = 0
 }
 
 // MARK: - RoutePlayer
@@ -34,8 +38,11 @@ struct RouteStats {
 //     OSM speed limits.
 //   • The car looks ahead and brakes smoothly *before* slower sections, sharp
 //     turns, red lights and stop signs, instead of only once it is inside them.
-//   • Red lights / stop signs: the car stops exactly at the line, waits, and
-//     pulls away again (TrafficStops).
+//   • Red lights / stop signs: the car stops exactly at the line (or at the end
+//     of the queue in front of it), waits, and pulls away again (TrafficStops).
+//   • Random traffic jams, mostly on fast roads: slow traffic or stop-and-go.
+//   • While standing still the GPS point drifts a few metres (GPSWobble).
+//   • How much of all this happens is set in TrafficSettingsStore (sliders + night mode).
 
 @MainActor
 final class RoutePlayer: ObservableObject {
@@ -88,6 +95,15 @@ final class RoutePlayer: ObservableObject {
     private var waitingStopIndex: Int?
     private var jitterState: Double = 0
     private var tickSource: DispatchSourceTimer?
+
+    // MARK: - Traffic jam state
+    private enum JamPhase { case slow, stand, crawl }
+    private var jamRemaining: TimeInterval = 0          // > 0 = in a jam
+    private var jamPhase: JamPhase = .slow
+    private var jamPhaseRemaining: TimeInterval = 0
+    private var jamSpeed: CLLocationSpeed = 0
+    private var jamIsStopAndGo = false
+    private var jamCooldown: TimeInterval = 0           // no new jam right after one
 
     private let simulator = LocationSimulator.shared
 
@@ -262,7 +278,13 @@ final class RoutePlayer: ObservableObject {
             if waitRemaining <= 0 {
                 waitRemaining = 0
                 if let idx = waitingStopIndex, trafficStops.indices.contains(idx) {
-                    trafficStops[idx].handled = true
+                    if trafficStops[idx].secondRed {
+                        // Green, but the queue was too long: roll up to the line
+                        // and wait for the next green there.
+                        TrafficStops.startSecondRed(&trafficStops[idx])
+                    } else {
+                        trafficStops[idx].handled = true
+                    }
                 }
                 waitingStopIndex = nil
             }
@@ -284,6 +306,9 @@ final class RoutePlayer: ObservableObject {
 
         // Target speed: look ahead and brake early for slower sections and stops.
         let segIndex = segmentIndex(at: odometer)
+        if !dwelling {
+            updateJam(segment: segIndex, dt: scaledDt)
+        }
         let nextStop = nextStopIndex()
         let targetSpeed: CLLocationSpeed = dwelling ? 0 : plannedTarget(segment: segIndex, nextStop: nextStop)
 
@@ -309,9 +334,9 @@ final class RoutePlayer: ObservableObject {
 
         // Arrive at a red light / stop sign: stop exactly at the line.
         if let idx = nextStop {
-            let distanceToStop = trafficStops[idx].odometer - odometer
+            let distanceToStop = trafficStops[idx].stopPoint - odometer
             if distanceToStop <= advance + 0.5 {
-                odometer = trafficStops[idx].odometer
+                odometer = max(odometer, trafficStops[idx].stopPoint)
                 currentSpeed = 0
                 waitRemaining = trafficStops[idx].wait
                 waitingStopIndex = idx
@@ -354,12 +379,91 @@ final class RoutePlayer: ObservableObject {
             at: odometer, coords: densified, cumulative: cumulative)
         currentCoordinate = coord
         updateStats(speed: speed, bearing: bearing)
-        Task { _ = await simulator.setLocation(coord) }
+        // GPS wobble while standing (red light, jam), fading out as the car moves.
+        let wobbleStrength = 1 - speed / 2
+        let sent = GPSWobble.shared.apply(to: coord, dt: tickInterval, strength: wobbleStrength)
+        Task { _ = await simulator.setLocation(sent) }
+    }
+
+    // MARK: - Traffic jams
+
+    /// Starts, advances and ends random traffic jams.
+    private func updateJam(segment: Int, dt: TimeInterval) {
+        if jamRemaining > 0 {
+            jamRemaining -= dt
+            jamPhaseRemaining -= dt
+            if jamRemaining <= 0 {
+                jamRemaining = 0
+                jamCooldown = TimeInterval.random(in: 120...300)
+                return
+            }
+            if jamPhaseRemaining <= 0 {
+                if jamIsStopAndGo {
+                    if jamPhase == .stand {
+                        jamPhase = .crawl                                       // roll a bit
+                        jamPhaseRemaining = TimeInterval.random(in: 8...25)
+                        jamSpeed = Double.random(in: 5...15) / 3.6
+                    } else {
+                        jamPhase = .stand                                       // stand again
+                        jamPhaseRemaining = TimeInterval.random(in: 20...60)
+                        jamSpeed = 0
+                    }
+                } else {
+                    jamPhaseRemaining = TimeInterval.random(in: 15...40)        // slow, speed varies
+                    jamSpeed = Double.random(in: 10...30) / 3.6
+                }
+            }
+            return
+        }
+
+        if jamCooldown > 0 {
+            jamCooldown -= dt
+            return
+        }
+
+        let density = TrafficSettingsStore.effectiveJams
+        guard density > 0, profile.mode == .drive, currentSpeed > 5 else { return }
+
+        // Fast road = limit (or, without one, the chosen speed) of 70 km/h or more.
+        let roadSpeed = roadLimits.indices.contains(segment) ? (roadLimits[segment] ?? userCruise) : userCruise
+        let fastRoad = roadSpeed >= 70 / 3.6
+
+        // Full slider: on average one jam every 5 minutes on fast roads, 4× rarer on small roads.
+        let meanInterval = 300 / density * (fastRoad ? 1 : 4)
+        guard Double.random(in: 0..<1) < dt / meanInterval else { return }
+
+        jamIsStopAndGo = Double.random(in: 0..<1) < (fastRoad ? 0.45 : 0.25)
+        if jamIsStopAndGo {
+            jamRemaining = TimeInterval.random(in: 120...300)
+            jamPhase = .crawl                       // slow down to the end of the jam first
+            jamPhaseRemaining = TimeInterval.random(in: 10...20)
+            jamSpeed = Double.random(in: 8...15) / 3.6
+        } else {
+            jamRemaining = TimeInterval.random(in: 60...180)
+            jamPhase = .slow
+            jamPhaseRemaining = TimeInterval.random(in: 15...40)
+            jamSpeed = Double.random(in: 10...30) / 3.6
+        }
     }
 
     private func resetWaiting() {
         waitRemaining = 0
         waitingStopIndex = nil
+        jamRemaining = 0
+        jamPhaseRemaining = 0
+        jamCooldown = 0
+    }
+
+    // MARK: - Traffic settings changed (sliders / night mode)
+
+    /// Re-decides the red lights and queues still ahead with the new settings.
+    /// The jam chance is read every tick, so it needs nothing here.
+    func applyTrafficSettings() {
+        // Leave lights within 300 m alone: the car may already be braking for them.
+        TrafficStops.rerollAhead(&trafficStops, from: odometer + 300, keep: waitingStopIndex)
+        if TrafficSettingsStore.effectiveJams <= 0 {
+            jamRemaining = 0
+        }
     }
 
     // MARK: - Speed planning
@@ -410,10 +514,13 @@ final class RoutePlayer: ObservableObject {
         }
 
         if let idx = nextStop {
-            let distance = trafficStops[idx].odometer - odometer
+            let distance = trafficStops[idx].stopPoint - odometer
             if distance <= horizon {
                 target = min(target, (2 * planBrake * max(distance - 1, 0)).squareRoot())
             }
+        }
+        if jamRemaining > 0 {
+            target = min(target, jamSpeed)
         }
         return max(target, 0)
     }
@@ -422,7 +529,7 @@ final class RoutePlayer: ObservableObject {
     private func nextStopIndex() -> Int? {
         guard stopAtTrafficControls, profile.mode == .drive else { return nil }
         return trafficStops.firstIndex { stop in
-            stop.willStop && !stop.handled && stop.odometer >= odometer - 0.5
+            stop.willStop && !stop.handled && stop.stopPoint >= odometer - 0.5
         }
     }
 
@@ -446,7 +553,9 @@ final class RoutePlayer: ObservableObject {
             progress: prog,
             eta: eta,
             waitRemaining: max(waitRemaining, 0),
-            waitingAt: waitingAt
+            waitingAt: waitingAt,
+            inTrafficJam: jamRemaining > 0,
+            jamRemaining: max(jamRemaining, 0)
         )
     }
 

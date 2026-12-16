@@ -42,6 +42,25 @@ final class SimulateViewModel: ObservableObject {
             applyDriveSettings()
         }
     }
+
+    // MARK: - Traffic & GPS realism (saved, applied live)
+    @Published var showTrafficSheet = false
+    @Published var trafficRedLights: Double = TrafficSettingsStore.redLights {
+        didSet { TrafficSettingsStore.redLights = trafficRedLights; player.applyTrafficSettings() }
+    }
+    @Published var trafficQueues: Double = TrafficSettingsStore.queues {
+        didSet { TrafficSettingsStore.queues = trafficQueues; player.applyTrafficSettings() }
+    }
+    @Published var trafficJams: Double = TrafficSettingsStore.jams {
+        didSet { TrafficSettingsStore.jams = trafficJams; player.applyTrafficSettings() }
+    }
+    @Published var gpsWobble: Double = TrafficSettingsStore.gpsWobble {
+        didSet { TrafficSettingsStore.gpsWobble = gpsWobble }
+    }
+    @Published var dayNightMode: DayNightMode = TrafficSettingsStore.dayNight {
+        didSet { TrafficSettingsStore.dayNight = dayNightMode; player.applyTrafficSettings() }
+    }
+
     @Published var mapPosition: MapCameraPosition = .automatic
 
     @Published var placementPhase: RoutePlacementPhase = .idle

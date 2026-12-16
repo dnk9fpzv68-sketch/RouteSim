@@ -17,6 +17,12 @@ struct LiveStatsView: View {
                     unit: waitingAt == .signal ? "red light" : "stop sign",
                     icon: "exclamationmark.octagon"
                 )
+            } else if stats.inTrafficJam {
+                statCell(
+                    value: "\(Int((stats.jamRemaining / 60).rounded(.up))) min",
+                    unit: "traffic jam",
+                    icon: "car.2.fill"
+                )
             } else {
                 statCell(
                     value: String(format: "%.0f°", stats.course),

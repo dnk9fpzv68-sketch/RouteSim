@@ -52,6 +52,9 @@ struct RouteEditorView: View {
         } message: {
             Text(vm.importError ?? "")
         }
+        .sheet(isPresented: $vm.showTrafficSheet) {
+            TrafficSettingsSheet(vm: vm)
+        }
         .sheet(isPresented: $vm.showSaveSheet) {
             SaveRouteSheet(name: $vm.routeName) {
                 vm.saveToLibrary()
@@ -172,6 +175,11 @@ struct RouteEditorView: View {
         ToolbarItem(placement: .navigationBarTrailing) {
             Menu {
                 Button("Save Route") { vm.showSaveSheet = true }
+                Button {
+                    vm.showTrafficSheet = true
+                } label: {
+                    Label("Verkehr & GPS", systemImage: "slider.horizontal.3")
+                }
                 Button("Clear Route", role: .destructive) {
                     vm.beginNewRoute(for: vm.selectedMode)
                 }

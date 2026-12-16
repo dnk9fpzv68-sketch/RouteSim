@@ -50,6 +50,14 @@ struct PlaybackControlsView: View {
                 .toggleStyle(.button)
 
                 Spacer(minLength: 0)
+
+                Button {
+                    vm.showTrafficSheet = true
+                } label: {
+                    Label("Verkehr", systemImage: TrafficSettingsStore.isNightNow ? "moon.stars.fill" : "slider.horizontal.3")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
             }
             .controlSize(.small)
         }

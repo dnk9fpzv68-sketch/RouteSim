@@ -90,8 +90,10 @@ final class LocationSimulator: ObservableObject {
 
     // MARK: - Hold / keep-alive
     //
-    // Keeps re-sending the last coordinate every 4 seconds so iOS does not
-    // revert to the real GPS while the player is paused or at end-of-route.
+    // Keeps re-sending the last coordinate every 4 seconds (2 s with GPS wobble)
+    // so iOS does not revert to the real GPS while the player is paused or at
+    // end-of-route. With GPS wobble on, the point slowly drifts a few metres
+    // around the coordinate like a real phone lying still.
 
     func startHold(at coordinate: CLLocationCoordinate2D) {
         // All hold state is changed in ONE main-thread block. Previously stopHold()
@@ -103,9 +105,11 @@ final class LocationSimulator: ObservableObject {
             self.holdCoordinate = coordinate
             self.isHolding = true
 
-            let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
+            // With GPS wobble on, send more often so the drift looks smooth.
+            let interval: TimeInterval = TrafficSettingsStore.wobbleRadius > 0.1 ? 2 : 4
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
                 guard let self, let coord = self.holdCoordinate else { return }
-                self.sendHold(coord)
+                self.sendHold(GPSWobble.shared.apply(to: coord, dt: interval))
             }
             // .common keeps the timer firing while the user scrolls or drags the map.
             RunLoop.main.add(timer, forMode: .common)
