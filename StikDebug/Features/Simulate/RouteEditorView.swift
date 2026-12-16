@@ -147,6 +147,13 @@ struct RouteEditorView: View {
 
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 0) {
+                Text("RouteSim")
+                    .font(.headline)
+                AppExpiryBadge()
+            }
+        }
         ToolbarItem(placement: .navigationBarLeading) {
             Button {
                 vm.showFilePicker = true
