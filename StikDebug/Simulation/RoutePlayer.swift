@@ -802,8 +802,10 @@ private enum OSMRoadData {
             (
               node(around:20,\(line))[highway=traffic_signals];
               node(around:20,\(line))[highway=stop];
-            );
-            out;
+            )->.c;
+            .c out;
+            way(bn.c)[highway];
+            out geom;
             """
             switch await run(query, coords: coords) {
             case .success(let parsed, let host):
@@ -911,6 +913,9 @@ private enum OSMRoadData {
 
         var ways: [(points: [CLLocationCoordinate2D], speed: CLLocationSpeed)] = []
         var controls: [TrafficControlNode] = []
+        var controlIndexByNodeID: [Int: Int] = [:]
+        // Roads the lights sit on (to tell which direction a light is for).
+        var roadsForControls: [(nodeIDs: [Int], points: [CLLocationCoordinate2D], oneway: Int)] = []
 
         for el in elements {
             guard let tags = el["tags"] as? [String: String] else { continue }
@@ -919,12 +924,37 @@ private enum OSMRoadData {
             if type == "node" {
                 guard let lat = el["lat"] as? Double, let lon = el["lon"] as? Double else { continue }
                 let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                let kind: TrafficControlKind
                 switch tags["highway"] {
-                case "traffic_signals": controls.append(TrafficControlNode(coordinate: coord, kind: .signal))
-                case "stop":            controls.append(TrafficControlNode(coordinate: coord, kind: .stopSign))
+                case "traffic_signals": kind = .signal
+                case "stop":            kind = .stopSign
+                default: continue
+                }
+                var node = TrafficControlNode(coordinate: coord, kind: kind)
+                switch tags["traffic_signals:direction"] ?? tags["direction"] {
+                case "forward":  node.directionTag = 1
+                case "backward": node.directionTag = -1
                 default: break
                 }
+                if let id = el["id"] as? Int {
+                    controlIndexByNodeID[id] = controls.count
+                }
+                controls.append(node)
                 continue
+            }
+
+            if type == "way",
+               let nodeIDs = el["nodes"] as? [Int],
+               let geom = el["geometry"] as? [[String: Double]],
+               geom.count == nodeIDs.count,
+               nodeIDs.contains(where: { controlIndexByNodeID[$0] != nil }) {
+                let pts = geom.compactMap { d -> CLLocationCoordinate2D? in
+                    guard let lat = d["lat"], let lon = d["lon"] else { return nil }
+                    return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                }
+                if pts.count == nodeIDs.count {
+                    roadsForControls.append((nodeIDs, pts, onewayValue(tags)))
+                }
             }
 
             guard let rawSpeed = tags["maxspeed"] ?? tags["maxspeed:forward"],
@@ -935,6 +965,17 @@ private enum OSMRoadData {
                 return CLLocationCoordinate2D(latitude: lat, longitude: lon)
             }
             if !pts.isEmpty { ways.append((pts, speed)) }
+        }
+
+        // Attach each road's direction at the light to that light.
+        for road in roadsForControls {
+            for (k, id) in road.nodeIDs.enumerated() {
+                guard let c = controlIndexByNodeID[id] else { continue }
+                let a = road.points[max(k - 1, 0)]
+                let b = road.points[min(k + 1, road.points.count - 1)]
+                guard a.latitude != b.latitude || a.longitude != b.longitude else { continue }
+                controls[c].roads.append((RouteGeometry.bearing(from: a, to: b), road.oneway))
+            }
         }
 
         return Result(limits: matchLimits(ways: ways, coords: coords), controls: controls)
@@ -1023,6 +1064,19 @@ private enum OSMRoadData {
         return picked
             .map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }
             .joined(separator: ",")
+    }
+
+    /// 1 = one-way along the drawing direction, -1 = against it, 0 = both ways.
+    private static func onewayValue(_ tags: [String: String]) -> Int {
+        switch tags["oneway"] {
+        case "yes", "true", "1": return 1
+        case "-1", "reverse":    return -1
+        case "no", "false", "0": return 0
+        default: break
+        }
+        if tags["junction"] == "roundabout" || tags["junction"] == "circular" { return 1 }
+        if tags["highway"] == "motorway" || tags["highway"] == "motorway_link" { return 1 }
+        return 0
     }
 
     private static func parseOSMSpeed(_ raw: String) -> CLLocationSpeed? {

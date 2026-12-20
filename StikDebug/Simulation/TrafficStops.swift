@@ -21,6 +21,40 @@ enum TrafficControlKind {
 struct TrafficControlNode {
     let coordinate: CLLocationCoordinate2D
     let kind: TrafficControlKind
+    /// The roads this light / sign sits on: the road's bearing at this point
+    /// (in the direction the road is drawn in OpenStreetMap) and its one-way
+    /// setting (0 = both directions, 1 = only along, -1 = only against).
+    var roads: [(bearing: Double, oneway: Int)] = []
+    /// OpenStreetMap "direction" tag: 1 = only for traffic along the road,
+    /// -1 = only against it, 0 = for everyone.
+    var directionTag: Int = 0
+
+    /// Does this light / sign apply to a car driving in `travelBearing`?
+    /// Lights that only face the other direction, and lights on the other
+    /// carriageway of a divided road, don't count.
+    func applies(toTravelBearing travelBearing: Double) -> Bool {
+        func diff(_ a: Double, _ b: Double) -> Double {
+            let d = abs((a - b).truncatingRemainder(dividingBy: 360))
+            return d > 180 ? 360 - d : d                 // 0 … 180
+        }
+        // Only roads running (roughly) the same way as the route matter;
+        // a crossing road at the same junction says nothing about us.
+        let aligned = roads.filter {
+            let d = diff($0.bearing, travelBearing)
+            return d < 35 || d > 145
+        }
+        guard !aligned.isEmpty else { return true }
+
+        func goingAlong(_ road: (bearing: Double, oneway: Int)) -> Bool {
+            diff(road.bearing, travelBearing) < 90
+        }
+        if directionTag != 0 {
+            return aligned.contains { goingAlong($0) == (directionTag == 1) }
+        }
+        return aligned.contains { road in
+            road.oneway == 0 || (road.oneway == 1) == goingAlong(road)
+        }
+    }
 }
 
 struct TrafficStop {
@@ -74,6 +108,9 @@ enum TrafficStops {
         for node in nodes {
             guard let odo = project(node.coordinate, coords: coords, cumulative: cumulative) else { continue }
             guard odo > edgeMargin, odo < total - edgeMargin else { continue }
+            // Skip lights for the other direction / the other carriageway.
+            let travelBearing = RouteGeometry.position(at: odo, coords: coords, cumulative: cumulative).bearing
+            guard node.applies(toTravelBearing: travelBearing) else { continue }
             found.append((odo, node.kind))
         }
         found.sort { $0.odometer < $1.odometer }
