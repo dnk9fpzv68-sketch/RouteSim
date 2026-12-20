@@ -23,6 +23,18 @@ struct LiveStatsView: View {
                     unit: "traffic jam",
                     icon: "car.2.fill"
                 )
+            } else if stats.showsTrafficInfo && stats.mapDataMissing {
+                statCell(
+                    value: "–",
+                    unit: "keine Ampeln",
+                    icon: "exclamationmark.triangle"
+                )
+            } else if stats.showsTrafficInfo {
+                statCell(
+                    value: "\(stats.lightsAhead)",
+                    unit: "Ampeln vor dir",
+                    icon: "light.beacon.max"
+                )
             } else {
                 statCell(
                     value: String(format: "%.0f°", stats.course),

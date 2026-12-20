@@ -22,6 +22,12 @@ struct RouteStats {
     var inTrafficJam: Bool = false
     /// Seconds until the jam clears.
     var jamRemaining: TimeInterval = 0
+    /// Drive only: show traffic-light info instead of the course.
+    var showsTrafficInfo: Bool = false
+    /// Traffic lights still ahead on the route (red and green).
+    var lightsAhead: Int = 0
+    /// The map server did not answer: no traffic lights and no speed limits on this route.
+    var mapDataMissing: Bool = false
 }
 
 // MARK: - RoutePlayer
@@ -84,6 +90,7 @@ final class RoutePlayer: ObservableObject {
     private var roadLimits: [CLLocationSpeed?] = []     // one per densified segment (OSM)
     private var turnFactors: [Double] = []              // one per densified segment, 0–1
     private var trafficStops: [TrafficStop] = []
+    private var mapDataLoaded = true                    // false = map server did not answer
     private var busAnchors: [BusStopAnchor] = []
     private var busStopStartTimes: [Int: TimeInterval] = [:]
 
@@ -127,12 +134,14 @@ final class RoutePlayer: ObservableObject {
 
         var limits = [CLLocationSpeed?](repeating: nil, count: segmentCount)
         var controls: [TrafficControlNode] = []
+        var mapDataLoaded = true
         if profile.useRoadSpeedLimits {
             let osm = await OSMRoadData.fetch(for: densified, includeTrafficControls: profile.mode == .drive)
             if osm.limits.count == segmentCount {
                 limits = osm.limits
             }
             controls = osm.controls
+            mapDataLoaded = osm.loaded
         }
 
         // Turn slowdown as a factor, so the target speed can change while playing.
@@ -153,6 +162,7 @@ final class RoutePlayer: ObservableObject {
         self.roadLimits = limits
         self.turnFactors = factors
         self.trafficStops = stops
+        self.mapDataLoaded = mapDataLoaded
         self.busAnchors = []
         self.odometer = 0
         self.currentSpeed = 0
@@ -580,6 +590,15 @@ final class RoutePlayer: ObservableObject {
         if jamRemaining > 0 {
             target = min(target, jamSpeed)
         }
+
+        // Arriving at the destination: brake gently (like a normal driver,
+        // not an emergency stop) and roll the last metres at walking pace.
+        if !loop, profile.mode != .standstill, let total = cumulative.last {
+            let arriveBrake = min(planBrake, 1.0)        // m/s² – calm braking
+            let toEnd = max(total - odometer, 0)
+            let arriveSpeed = max((2 * arriveBrake * toEnd).squareRoot(), 1.2)
+            target = min(target, arriveSpeed)
+        }
         return max(target, 0)
     }
 
@@ -613,7 +632,10 @@ final class RoutePlayer: ObservableObject {
             waitRemaining: max(waitRemaining, 0),
             waitingAt: waitingAt,
             inTrafficJam: jamRemaining > 0,
-            jamRemaining: max(jamRemaining, 0)
+            jamRemaining: max(jamRemaining, 0),
+            showsTrafficInfo: profile.mode == .drive,
+            lightsAhead: trafficStops.filter { $0.kind == .signal && $0.odometer > odometer }.count,
+            mapDataMissing: !mapDataLoaded
         )
     }
 
@@ -640,6 +662,8 @@ private enum OSMRoadData {
     struct Result {
         var limits: [CLLocationSpeed?]
         var controls: [TrafficControlNode]
+        /// False when no server could deliver map data (no lights, no speed limits).
+        var loaded = false
     }
 
     /// Ways further than this from a segment don't set its speed limit.
@@ -652,21 +676,38 @@ private enum OSMRoadData {
         let count = max(1, coords.count - 1)
         let empty = Result(limits: [CLLocationSpeed?](repeating: nil, count: count), controls: [])
         guard coords.count >= 2,
-              let query = overpassQuery(for: coords, includeTrafficControls: includeTrafficControls),
-              let url = URL(string: "https://overpass-api.de/api/interpreter") else { return empty }
+              let query = overpassQuery(for: coords, includeTrafficControls: includeTrafficControls)
+        else { return empty }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = Data(query.utf8)
-        request.timeoutInterval = 20
+        // The free Overpass servers are often busy (especially in the evening).
+        // Try the next one if a server fails or sends something that is not map data.
+        for server in servers {
+            guard let url = URL(string: server) else { continue }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = Data(query.utf8)
+            request.timeoutInterval = 25
 
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return empty }
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
 
-        // Parsing and matching can take a moment on long routes: keep it off the main thread.
-        return await Task.detached(priority: .userInitiated) {
-            OSMRoadData.parse(data: data, coords: coords) ?? empty
-        }.value
+            // Parsing and matching can take a moment on long routes: keep it off the main thread.
+            let parsed = await Task.detached(priority: .userInitiated) {
+                OSMRoadData.parse(data: data, coords: coords)
+            }.value
+            if var parsed {
+                parsed.loaded = true
+                return parsed
+            }
+        }
+        return empty
     }
+
+    private static let servers = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+    ]
 
     private static func parse(data: Data, coords: [CLLocationCoordinate2D]) -> Result? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
