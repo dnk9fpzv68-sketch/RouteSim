@@ -28,6 +28,8 @@ struct RouteStats {
     var lightsAhead: Int = 0
     /// The map server did not answer: no traffic lights and no speed limits on this route.
     var mapDataMissing: Bool = false
+    /// Traffic lights are still being loaded.
+    var mapLoading: Bool = false
     /// What happened while loading traffic lights / speed limits (shown small under the stats).
     var mapStatus: String = ""
 }
@@ -108,6 +110,7 @@ final class RoutePlayer: ObservableObject {
     private var trafficStops: [TrafficStop] = []
     private var mapDataLoaded = true                    // false = map server did not answer
     private var mapStatus = ""                          // what happened while loading map data
+    private var mapLoading = false                      // still trying to load map data
     private var routeToken = 0                          // changes with every new route
     private var mapRetryTask: Task<Void, Never>?
     private var busAnchors: [BusStopAnchor] = []
@@ -153,19 +156,10 @@ final class RoutePlayer: ObservableObject {
         let total = cumulative.last ?? 0
         let segmentCount = max(1, densified.count - 1)
 
-        var limits = [CLLocationSpeed?](repeating: nil, count: segmentCount)
-        var controls: [TrafficControlNode] = []
-        var mapDataLoaded = true
-        var mapStatus = ""
-        if profile.useRoadSpeedLimits {
-            let osm = await OSMRoadData.fetch(for: densified, includeTrafficControls: profile.mode == .drive)
-            if osm.limits.count == segmentCount {
-                limits = osm.limits
-            }
-            controls = osm.controls
-            mapDataLoaded = osm.loaded
-            mapStatus = osm.status
-        }
+        // Speed limits and traffic lights are NOT waited for: the route starts
+        // right away and they are loaded in the background (startMapLoad).
+        let limits = [CLLocationSpeed?](repeating: nil, count: segmentCount)
+        let needsMapData = profile.useRoadSpeedLimits
 
         // Turn slowdown as a factor, so the target speed can change while playing.
         var factors = [Double](repeating: 1, count: segmentCount)
@@ -178,15 +172,14 @@ final class RoutePlayer: ObservableObject {
             )
         }
 
-        let stops = TrafficStops.build(from: controls, coords: densified, cumulative: cumulative)
-
         self.densified = densified
         self.cumulative = cumulative
         self.roadLimits = limits
         self.turnFactors = factors
-        self.trafficStops = stops
-        self.mapDataLoaded = mapDataLoaded
-        self.mapStatus = mapStatus
+        self.trafficStops = []
+        self.mapDataLoaded = !needsMapData
+        self.mapLoading = needsMapData
+        self.mapStatus = needsMapData ? "Ampeln werden geladen …" : ""
         self.busAnchors = []
         self.odometer = 0
         self.currentSpeed = 0
@@ -197,50 +190,84 @@ final class RoutePlayer: ObservableObject {
         self.publishMarkers()
         self.isPreparing = false
 
-        if profile.mode == .drive, profile.useRoadSpeedLimits, !mapDataLoaded {
-            startMapRetry()
+        if needsMapData {
+            startMapLoad()
         }
     }
 
-    // MARK: - Load traffic lights later
+    // MARK: - Load traffic lights and speed limits in the background
 
-    /// The map servers did not answer when the route started: keep trying every
-    /// 30 s while the route exists. When it works, the lights ahead appear on
-    /// the map and the car starts stopping at them (lights too close to brake
-    /// for safely are skipped).
-    private func startMapRetry() {
+    /// Loads speed limits and traffic lights while the route is already running.
+    /// If the map servers don't answer, lights saved from earlier drives are used,
+    /// and it keeps trying every 20 s (up to ~5 min). Lights the car is already
+    /// too close to for a calm stop are skipped.
+    private func startMapLoad() {
         mapRetryTask?.cancel()
         let token = routeToken
         let coords = densified
         let segmentCount = max(1, coords.count - 1)
+        let withLights = profile.mode == .drive
         mapRetryTask = Task { [weak self] in
-            for attempt in 1...10 {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            var lightsDone = !withLights
+            var limitsDone = false
+            for attempt in 0..<15 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                }
                 if Task.isCancelled { return }
                 guard let player = self, player.routeToken == token else { return }
-                player.mapStatus = "Ampeln: neuer Versuch \(attempt) von 10 …"
 
-                let osm = await OSMRoadData.fetch(for: coords, includeTrafficControls: true)
-                if Task.isCancelled || player.routeToken != token { return }
-
-                if osm.limits.count == segmentCount, osm.limits.contains(where: { $0 != nil }) {
-                    player.roadLimits = osm.limits
-                }
-                player.mapStatus = osm.status
-                if osm.loaded {
-                    var stops = TrafficStops.build(from: osm.controls, coords: coords, cumulative: player.cumulative)
-                    let tooClose = player.odometer + 150
-                    for i in stops.indices where stops[i].odometer < tooClose {
-                        stops[i].handled = true
-                        stops[i].willStop = false
+                // Lights first: they matter most and their query is tiny.
+                if !lightsDone {
+                    if attempt > 0 {
+                        player.mapStatus = "Ampeln: neuer Versuch \(attempt) …"
                     }
-                    player.trafficStops = stops
-                    player.mapDataLoaded = true
-                    player.publishMarkers()
-                    return
+                    let lights = await OSMRoadData.fetchLights(for: coords)
+                    if Task.isCancelled || player.routeToken != token { return }
+                    player.mapStatus = lights.status
+                    if lights.loaded {
+                        player.applyLoadedControls(lights.controls)
+                        // Saved lights: keep trying for fresh ones from a server.
+                        lightsDone = !lights.fromCache
+                    }
                 }
+
+                if !limitsDone, let limits = await OSMRoadData.fetchLimits(for: coords) {
+                    if Task.isCancelled || player.routeToken != token { return }
+                    if limits.count == segmentCount {
+                        player.roadLimits = limits
+                    }
+                    limitsDone = true
+                }
+
+                if lightsDone && limitsDone { return }
+            }
+            if let player = self, player.routeToken == token {
+                player.mapLoading = false
             }
         }
+    }
+
+    private func applyLoadedControls(_ controls: [TrafficControlNode]) {
+        var stops = TrafficStops.build(from: controls, coords: densified, cumulative: cumulative)
+        // Distance needed to stop calmly from the current speed, plus a bit.
+        let tooClose = odometer + currentSpeed * currentSpeed / (2 * 2.0) + 20
+        for i in stops.indices where stops[i].odometer < tooClose {
+            stops[i].handled = true
+            stops[i].willStop = false
+        }
+        // Don't drop a light the car is waiting at right now.
+        if waitRemaining > 0, let idx = waitingStopIndex, trafficStops.indices.contains(idx) {
+            let current = trafficStops[idx]
+            stops.removeAll { abs($0.odometer - current.odometer) < TrafficStops.mergeDistance }
+            stops.append(current)
+            stops.sort { $0.odometer < $1.odometer }
+            waitingStopIndex = stops.firstIndex { $0.odometer == current.odometer }
+        }
+        trafficStops = stops
+        mapDataLoaded = true
+        mapLoading = false
+        publishMarkers()
     }
 
     // MARK: - Map icons
@@ -743,7 +770,8 @@ final class RoutePlayer: ObservableObject {
             jamRemaining: max(jamRemaining, 0),
             showsTrafficInfo: profile.mode == .drive,
             lightsAhead: trafficStops.filter { $0.kind == .signal && $0.odometer > odometer }.count,
-            mapDataMissing: !mapDataLoaded,
+            mapDataMissing: !mapDataLoaded && !mapLoading,
+            mapLoading: mapLoading && !mapDataLoaded,
             mapStatus: profile.mode == .drive ? mapStatus : ""
         )
     }
@@ -775,17 +803,16 @@ private enum OSMRoadData {
         var loaded = false
         /// Short text for the screen: what happened while loading.
         var status = ""
+        /// Lights came from the saved list on the phone, not from a server.
+        var fromCache = false
     }
 
     /// Ways further than this from a segment don't set its speed limit.
     static let maxWayDistance: CLLocationDistance = 25
 
-    /// Traffic lights and speed limits are loaded separately: the light query is
-    /// tiny and almost always works, even when the speed-limit query is too big.
-    static func fetch(
-        for coords: [CLLocationCoordinate2D],
-        includeTrafficControls: Bool
-    ) async -> Result {
+    /// Traffic lights and stop signs along the route (tiny query, loads fast).
+    /// If no server answers, lights saved from earlier drives are used.
+    static func fetchLights(for coords: [CLLocationCoordinate2D]) async -> Result {
         let count = max(1, coords.count - 1)
         var result = Result(limits: [CLLocationSpeed?](repeating: nil, count: count), controls: [])
         let line = sampledLine(coords)
@@ -793,32 +820,43 @@ private enum OSMRoadData {
             result.status = "Route zu kurz"
             return result
         }
-
-        var parts: [String] = []
-
-        if includeTrafficControls {
-            let query = """
-            [out:json][timeout:25];
-            (
-              node(around:20,\(line))[highway=traffic_signals];
-              node(around:20,\(line))[highway=stop];
-            )->.c;
-            .c out;
-            way(bn.c)[highway];
-            out geom;
-            """
-            switch await run(query, coords: coords) {
-            case .success(let parsed, let host):
-                result.controls = parsed.controls
+        let query = """
+        [out:json][timeout:25];
+        (
+          node(around:20,\(line))[highway=traffic_signals];
+          node(around:20,\(line))[highway=stop];
+        )->.c;
+        .c out;
+        way(bn.c)[highway];
+        out geom;
+        """
+        switch await run(query, coords: coords) {
+        case .success(let parsed, let host):
+            result.controls = parsed.controls
+            result.loaded = true
+            TrafficLightCache.store(parsed.controls)
+            let lights = parsed.controls.filter { $0.kind == .signal }.count
+            result.status = "\(lights) Ampeln geladen (\(host))"
+        case .failure(let why):
+            let saved = TrafficLightCache.nodes(near: coords)
+            if !saved.isEmpty {
+                result.controls = saved
                 result.loaded = true
-                let lights = parsed.controls.filter { $0.kind == .signal }.count
-                parts.append("\(lights) Ampeln geladen (\(host))")
-            case .failure(let why):
-                parts.append("Ampeln: Fehler – \(why)")
+                result.fromCache = true
+                let lights = saved.filter { $0.kind == .signal }.count
+                result.status = "\(lights) Ampeln aus dem Speicher (Server gerade nicht erreichbar)"
+            } else {
+                result.status = "Ampeln: Fehler – \(why)"
             }
         }
+        return result
+    }
 
-        let limitQuery = """
+    /// Speed limit for every route segment, or nil if no server answered.
+    static func fetchLimits(for coords: [CLLocationCoordinate2D]) async -> [CLLocationSpeed?]? {
+        let line = sampledLine(coords)
+        guard coords.count >= 2, !line.isEmpty else { return nil }
+        let query = """
         [out:json][timeout:25];
         (
           way(around:30,\(line))[highway][maxspeed];
@@ -826,18 +864,10 @@ private enum OSMRoadData {
         );
         out geom;
         """
-        switch await run(limitQuery, coords: coords) {
-        case .success(let parsed, _):
-            if parsed.limits.count == count {
-                result.limits = parsed.limits
-            }
-            if !includeTrafficControls { result.loaded = true }
-        case .failure:
-            parts.append("Tempolimits fehlen")
+        switch await run(query, coords: coords) {
+        case .success(let parsed, _): return parsed.limits
+        case .failure: return nil
         }
-
-        result.status = parts.joined(separator: " · ")
-        return result
     }
 
     private enum RunResult {
@@ -865,7 +895,7 @@ private enum OSMRoadData {
             request.httpBody = Data("data=\(encoded)".utf8)
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             request.setValue("RouteSim/1.0 (iOS location simulator)", forHTTPHeaderField: "User-Agent")
-            request.timeoutInterval = 30
+            request.timeoutInterval = 15
 
             guard let (data, response) = try? await URLSession.shared.data(for: request) else {
                 errors.append("\(host): keine Verbindung")
@@ -938,6 +968,7 @@ private enum OSMRoadData {
                 }
                 if let id = el["id"] as? Int {
                     controlIndexByNodeID[id] = controls.count
+                    node.osmID = id
                 }
                 controls.append(node)
                 continue

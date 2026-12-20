@@ -1,3 +1,4 @@
+import Foundation
 import CoreLocation
 
 // MARK: - Traffic lights and stop signs along a route
@@ -28,6 +29,8 @@ struct TrafficControlNode {
     /// OpenStreetMap "direction" tag: 1 = only for traffic along the road,
     /// -1 = only against it, 0 = for everyone.
     var directionTag: Int = 0
+    /// OpenStreetMap id (0 = unknown), used by the saved list.
+    var osmID: Int = 0
 
     /// Does this light / sign apply to a car driving in `travelBearing`?
     /// Lights that only face the other direction, and lights on the other
@@ -234,5 +237,81 @@ enum TrafficStops {
             }
         }
         return best?.odo
+    }
+}
+
+// MARK: - Saved traffic lights
+//
+// Every light and stop sign loaded from a map server is kept in a small file on
+// the phone. When the servers are busy, lights near the route are taken from
+// there, so routes you have driven before still have their lights.
+
+enum TrafficLightCache {
+    private struct Entry: Codable {
+        let id: Int
+        let lat: Double
+        let lon: Double
+        let signal: Bool
+        let dir: Int
+        let roads: [[Double]]          // [bearing, oneway]
+    }
+
+    /// Keep at most this many (oldest are dropped first).
+    private static let maxEntries = 30_000
+    private static let lock = NSLock()
+
+    private static var fileURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("routesim-traffic-lights.json")
+    }
+
+    private static func readAll() -> [Entry] {
+        guard let url = fileURL, let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+    }
+
+    static func store(_ nodes: [TrafficControlNode]) {
+        let fresh = nodes.filter { $0.osmID != 0 }
+        guard !fresh.isEmpty, let url = fileURL else { return }
+        lock.lock(); defer { lock.unlock() }
+        let freshIDs = Set(fresh.map(\.osmID))
+        var all = readAll().filter { !freshIDs.contains($0.id) }
+        all += fresh.map { n in
+            Entry(id: n.osmID,
+                  lat: n.coordinate.latitude,
+                  lon: n.coordinate.longitude,
+                  signal: n.kind == .signal,
+                  dir: n.directionTag,
+                  roads: n.roads.map { [$0.bearing, Double($0.oneway)] })
+        }
+        if all.count > maxEntries {
+            all.removeFirst(all.count - maxEntries)
+        }
+        if let data = try? JSONEncoder().encode(all) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Saved lights inside the area of the route (a little wider).
+    static func nodes(near coords: [CLLocationCoordinate2D]) -> [TrafficControlNode] {
+        guard let minLat = coords.map(\.latitude).min(), let maxLat = coords.map(\.latitude).max(),
+              let minLon = coords.map(\.longitude).min(), let maxLon = coords.map(\.longitude).max()
+        else { return [] }
+        let pad = 0.001
+        lock.lock(); defer { lock.unlock() }
+        return readAll().compactMap { e in
+            guard e.lat >= minLat - pad, e.lat <= maxLat + pad,
+                  e.lon >= minLon - pad, e.lon <= maxLon + pad else { return nil }
+            var node = TrafficControlNode(
+                coordinate: CLLocationCoordinate2D(latitude: e.lat, longitude: e.lon),
+                kind: e.signal ? .signal : .stopSign)
+            node.directionTag = e.dir
+            node.osmID = e.id
+            node.roads = e.roads.compactMap { r in
+                r.count == 2 ? (bearing: r[0], oneway: Int(r[1])) : nil
+            }
+            return node
+        }
     }
 }

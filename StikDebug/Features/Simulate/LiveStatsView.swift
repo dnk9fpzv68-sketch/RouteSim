@@ -37,6 +37,12 @@ struct LiveStatsView: View {
                     unit: "traffic jam",
                     icon: "car.2.fill"
                 )
+            } else if stats.showsTrafficInfo && stats.mapLoading {
+                statCell(
+                    value: "…",
+                    unit: "Ampeln laden",
+                    icon: "arrow.triangle.2.circlepath"
+                )
             } else if stats.showsTrafficInfo && stats.mapDataMissing {
                 statCell(
                     value: "–",
