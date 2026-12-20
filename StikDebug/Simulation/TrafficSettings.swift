@@ -32,6 +32,7 @@ enum TrafficSettingsStore {
     private static let jamsKey       = "routesim.traffic.jams"
     private static let wobbleKey     = "routesim.traffic.gpsWobble"
     private static let dayNightKey   = "routesim.traffic.dayNight"
+    private static let paceKey       = "routesim.traffic.paceVariation"
 
     /// Night starts at 22:00 and ends at 06:00 in auto mode.
     static let nightStartHour = 22
@@ -61,6 +62,13 @@ enum TrafficSettingsStore {
     static var gpsWobble: Double {
         get { value(wobbleKey, default: 0.5) }
         set { UserDefaults.standard.set(clamp(newValue), forKey: wobbleKey) }
+    }
+
+    /// How often and how much the car briefly drives a bit slower than the chosen
+    /// speed (like a real driver taking the foot off the gas now and then).
+    static var paceVariation: Double {
+        get { value(paceKey, default: 0.5) }
+        set { UserDefaults.standard.set(clamp(newValue), forKey: paceKey) }
     }
 
     static var dayNight: DayNightMode {

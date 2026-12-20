@@ -105,6 +105,12 @@ final class RoutePlayer: ObservableObject {
     private var jamIsStopAndGo = false
     private var jamCooldown: TimeInterval = 0           // no new jam right after one
 
+    // MARK: - Pace variation ("foot off the gas" now and then)
+    private var paceFactor: Double = 1                  // applied to cruise speed, eases toward paceTarget
+    private var paceTarget: Double = 1
+    private var paceRemaining: TimeInterval = 0         // > 0 = currently driving a bit slower
+    private var paceCooldown: TimeInterval = 30
+
     private let simulator = LocationSimulator.shared
 
     // MARK: - Prepare
@@ -309,6 +315,7 @@ final class RoutePlayer: ObservableObject {
         if !dwelling {
             updateJam(segment: segIndex, dt: scaledDt)
         }
+        updatePace(dt: scaledDt)
         let nextStop = nextStopIndex()
         let targetSpeed: CLLocationSpeed = dwelling ? 0 : plannedTarget(segment: segIndex, nextStop: nextStop)
 
@@ -452,6 +459,54 @@ final class RoutePlayer: ObservableObject {
         jamRemaining = 0
         jamPhaseRemaining = 0
         jamCooldown = 0
+        paceFactor = 1
+        paceTarget = 1
+        paceRemaining = 0
+        paceCooldown = 30
+    }
+
+    // MARK: - Pace variation
+
+    /// Now and then the driver gets a little slower than the chosen speed for a
+    /// short while (e.g. 50 → ~43 km/h) and then speeds up again. The change is
+    /// eased in and out over several seconds so it never looks like a jump.
+    private func updatePace(dt: TimeInterval) {
+        let strength = TrafficSettingsStore.paceVariation
+
+        if paceRemaining > 0 {
+            paceRemaining -= dt
+            if paceRemaining <= 0 {
+                paceRemaining = 0
+                paceTarget = 1
+                paceCooldown = TimeInterval.random(in: 20...45)
+            }
+        } else if paceCooldown > 0 {
+            paceCooldown -= dt
+        } else if strength > 0,
+                  profile.mode == .drive,
+                  jamRemaining <= 0,
+                  currentSpeed > 5 {
+            // Middle slider: on average about every 2 minutes, full slider about every minute.
+            let meanInterval = 60 + 120 * (1 - strength)
+            if Double.random(in: 0..<1) < dt / meanInterval {
+                // Middle slider: up to ~17 % slower, full slider: up to 25 %.
+                let maxDrop = 0.10 + 0.15 * strength
+                paceTarget = 1 - maxDrop * Double.random(in: 0.5...1)
+                paceRemaining = TimeInterval.random(in: 8...30)
+            }
+        }
+        if strength <= 0 {
+            paceTarget = 1
+            paceRemaining = 0
+        }
+
+        // Ease gently: lifting the foot takes ~5–10 s, picking up speed again a bit longer.
+        let rate = (paceFactor > paceTarget ? 0.02 : 0.015) * dt
+        if paceFactor > paceTarget {
+            paceFactor = max(paceTarget, paceFactor - rate)
+        } else {
+            paceFactor = min(paceTarget, paceFactor + rate)
+        }
     }
 
     // MARK: - Traffic settings changed (sliders / night mode)
@@ -486,6 +541,9 @@ final class RoutePlayer: ObservableObject {
             } else if followSpeedLimits {
                 v = min(v, limit)               // user speed, but never above the limit
             }
+        }
+        if profile.mode == .drive {
+            v *= paceFactor                     // sometimes a little slower, like a real driver
         }
         if turnFactors.indices.contains(i) {
             v *= turnFactors[i]

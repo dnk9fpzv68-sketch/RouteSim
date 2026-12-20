@@ -54,6 +54,9 @@ final class SimulateViewModel: ObservableObject {
     @Published var trafficJams: Double = TrafficSettingsStore.jams {
         didSet { TrafficSettingsStore.jams = trafficJams; player.applyTrafficSettings() }
     }
+    @Published var paceVariation: Double = TrafficSettingsStore.paceVariation {
+        didSet { TrafficSettingsStore.paceVariation = paceVariation }
+    }
     @Published var gpsWobble: Double = TrafficSettingsStore.gpsWobble {
         didSet { TrafficSettingsStore.gpsWobble = gpsWobble }
     }

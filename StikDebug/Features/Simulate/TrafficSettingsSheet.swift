@@ -47,6 +47,12 @@ struct TrafficSettingsSheet: View {
                         value: $vm.trafficJams,
                         hint: "Zähflüssiger Verkehr oder Stop-and-go, meistens auf schnellen Straßen. Ganz rechts ungefähr alle 5 Minuten."
                     )
+                    levelSlider(
+                        title: "Tempo schwankt",
+                        icon: "speedometer",
+                        value: $vm.paceVariation,
+                        hint: "Ab und zu kurz etwas langsamer als eingestellt, wie ein echter Fahrer, und dann sanft wieder hoch. Mittel: bei 50 km/h mal ca. 41–46 km/h. Ganz rechts höchstens ein Viertel langsamer."
+                    )
                 } header: {
                     Text("Verkehr (nur Drive)")
                 } footer: {
