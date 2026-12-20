@@ -4,6 +4,20 @@ struct LiveStatsView: View {
     let stats: RouteStats
 
     var body: some View {
+        VStack(spacing: 2) {
+            statsRow
+            if !stats.mapStatus.isEmpty {
+                Text(stats.mapStatus)
+                    .font(.caption2)
+                    .foregroundStyle(stats.mapDataMissing ? .red : .secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+            }
+        }
+    }
+
+    private var statsRow: some View {
         HStack(spacing: 0) {
             statCell(
                 value: String(format: "%.0f", stats.speedKmh),

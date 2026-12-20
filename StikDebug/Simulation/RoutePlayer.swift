@@ -28,6 +28,8 @@ struct RouteStats {
     var lightsAhead: Int = 0
     /// The map server did not answer: no traffic lights and no speed limits on this route.
     var mapDataMissing: Bool = false
+    /// What happened while loading traffic lights / speed limits (shown small under the stats).
+    var mapStatus: String = ""
 }
 
 /// One traffic light or stop sign, as a small icon on the map.
@@ -105,6 +107,7 @@ final class RoutePlayer: ObservableObject {
     private var turnFactors: [Double] = []              // one per densified segment, 0–1
     private var trafficStops: [TrafficStop] = []
     private var mapDataLoaded = true                    // false = map server did not answer
+    private var mapStatus = ""                          // what happened while loading map data
     private var busAnchors: [BusStopAnchor] = []
     private var busStopStartTimes: [Int: TimeInterval] = [:]
 
@@ -149,6 +152,7 @@ final class RoutePlayer: ObservableObject {
         var limits = [CLLocationSpeed?](repeating: nil, count: segmentCount)
         var controls: [TrafficControlNode] = []
         var mapDataLoaded = true
+        var mapStatus = ""
         if profile.useRoadSpeedLimits {
             let osm = await OSMRoadData.fetch(for: densified, includeTrafficControls: profile.mode == .drive)
             if osm.limits.count == segmentCount {
@@ -156,6 +160,7 @@ final class RoutePlayer: ObservableObject {
             }
             controls = osm.controls
             mapDataLoaded = osm.loaded
+            mapStatus = osm.status
         }
 
         // Turn slowdown as a factor, so the target speed can change while playing.
@@ -177,6 +182,7 @@ final class RoutePlayer: ObservableObject {
         self.turnFactors = factors
         self.trafficStops = stops
         self.mapDataLoaded = mapDataLoaded
+        self.mapStatus = mapStatus
         self.busAnchors = []
         self.odometer = 0
         self.currentSpeed = 0
@@ -686,7 +692,8 @@ final class RoutePlayer: ObservableObject {
             jamRemaining: max(jamRemaining, 0),
             showsTrafficInfo: profile.mode == .drive,
             lightsAhead: trafficStops.filter { $0.kind == .signal && $0.odometer > odometer }.count,
-            mapDataMissing: !mapDataLoaded
+            mapDataMissing: !mapDataLoaded,
+            mapStatus: profile.mode == .drive ? mapStatus : ""
         )
     }
 
@@ -713,45 +720,120 @@ private enum OSMRoadData {
     struct Result {
         var limits: [CLLocationSpeed?]
         var controls: [TrafficControlNode]
-        /// False when no server could deliver map data (no lights, no speed limits).
+        /// False when no server could deliver the traffic lights (or, outside Drive, the speed limits).
         var loaded = false
+        /// Short text for the screen: what happened while loading.
+        var status = ""
     }
 
     /// Ways further than this from a segment don't set its speed limit.
     static let maxWayDistance: CLLocationDistance = 25
 
+    /// Traffic lights and speed limits are loaded separately: the light query is
+    /// tiny and almost always works, even when the speed-limit query is too big.
     static func fetch(
         for coords: [CLLocationCoordinate2D],
         includeTrafficControls: Bool
     ) async -> Result {
         let count = max(1, coords.count - 1)
-        let empty = Result(limits: [CLLocationSpeed?](repeating: nil, count: count), controls: [])
-        guard coords.count >= 2,
-              let query = overpassQuery(for: coords, includeTrafficControls: includeTrafficControls)
-        else { return empty }
+        var result = Result(limits: [CLLocationSpeed?](repeating: nil, count: count), controls: [])
+        let line = sampledLine(coords)
+        guard coords.count >= 2, !line.isEmpty else {
+            result.status = "Route zu kurz"
+            return result
+        }
 
-        // The free Overpass servers are often busy (especially in the evening).
-        // Try the next one if a server fails or sends something that is not map data.
+        var parts: [String] = []
+
+        if includeTrafficControls {
+            let query = """
+            [out:json][timeout:25];
+            (
+              node(around:20,\(line))[highway=traffic_signals];
+              node(around:20,\(line))[highway=stop];
+            );
+            out;
+            """
+            switch await run(query, coords: coords) {
+            case .success(let parsed, let host):
+                result.controls = parsed.controls
+                result.loaded = true
+                let lights = parsed.controls.filter { $0.kind == .signal }.count
+                parts.append("\(lights) Ampeln geladen (\(host))")
+            case .failure(let why):
+                parts.append("Ampeln: Fehler – \(why)")
+            }
+        }
+
+        let limitQuery = """
+        [out:json][timeout:25];
+        (
+          way(around:30,\(line))[highway][maxspeed];
+          way(around:30,\(line))[highway]["maxspeed:forward"];
+        );
+        out geom;
+        """
+        switch await run(limitQuery, coords: coords) {
+        case .success(let parsed, _):
+            if parsed.limits.count == count {
+                result.limits = parsed.limits
+            }
+            if !includeTrafficControls { result.loaded = true }
+        case .failure:
+            parts.append("Tempolimits fehlen")
+        }
+
+        result.status = parts.joined(separator: " · ")
+        return result
+    }
+
+    private enum RunResult {
+        case success(Result, host: String)
+        case failure(String)
+    }
+
+    /// Sends `query` to the Overpass servers one after another until one gives
+    /// real map data. A busy server sometimes answers "OK" with an empty list
+    /// and an error remark – that counts as a failure, not as "no lights".
+    private static func run(_ query: String, coords: [CLLocationCoordinate2D]) async -> RunResult {
+        var errors: [String] = []
         for server in servers {
             guard let url = URL(string: server) else { continue }
+            let host = url.host ?? server
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.httpBody = Data(query.utf8)
-            request.timeoutInterval = 25
+            let encoded = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? query
+            request.httpBody = Data("data=\(encoded)".utf8)
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.setValue("RouteSim/1.0 (iOS location simulator)", forHTTPHeaderField: "User-Agent")
+            request.timeoutInterval = 30
 
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
+            guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+                errors.append("\(host): keine Verbindung")
+                continue
+            }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                errors.append("\(host): HTTP \(code)")
+                continue
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let remark = json["remark"] as? String,
+               remark.lowercased().contains("error") {
+                errors.append("\(host): überlastet")
+                continue
+            }
 
             // Parsing and matching can take a moment on long routes: keep it off the main thread.
             let parsed = await Task.detached(priority: .userInitiated) {
                 OSMRoadData.parse(data: data, coords: coords)
             }.value
-            if var parsed {
-                parsed.loaded = true
-                return parsed
+            if let parsed {
+                return .success(parsed, host: host)
             }
+            errors.append("\(host): unlesbar")
         }
-        return empty
+        return .failure(errors.isEmpty ? "kein Server" : errors.joined(separator: ", "))
     }
 
     private static let servers = [
@@ -854,30 +936,6 @@ private enum OSMRoadData {
             }
         }
         return limits
-    }
-
-    private static func overpassQuery(
-        for coords: [CLLocationCoordinate2D],
-        includeTrafficControls: Bool
-    ) -> String? {
-        // Only ask for things in a narrow strip along the route ("around" a line),
-        // not the whole rectangle around it: a big rectangle over a city is so
-        // much data that the server often gives up, and then there are no lights.
-        let line = sampledLine(coords)
-        guard !line.isEmpty else { return nil }
-        let controls = includeTrafficControls ? """
-          node(around:20,\(line))[highway=traffic_signals];
-          node(around:20,\(line))[highway=stop];
-        """ : ""
-        return """
-        [out:json][timeout:25];
-        (
-        \(controls)
-          way(around:30,\(line))[highway][maxspeed];
-          way(around:30,\(line))[highway]["maxspeed:forward"];
-        );
-        out geom;
-        """
     }
 
     /// Route points about every 30 m (at most ~800), as "lat,lon,lat,lon,…".
