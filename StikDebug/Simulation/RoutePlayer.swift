@@ -108,6 +108,8 @@ final class RoutePlayer: ObservableObject {
     private var trafficStops: [TrafficStop] = []
     private var mapDataLoaded = true                    // false = map server did not answer
     private var mapStatus = ""                          // what happened while loading map data
+    private var routeToken = 0                          // changes with every new route
+    private var mapRetryTask: Task<Void, Never>?
     private var busAnchors: [BusStopAnchor] = []
     private var busStopStartTimes: [Int: TimeInterval] = [:]
 
@@ -141,6 +143,8 @@ final class RoutePlayer: ObservableObject {
 
     func prepare() async {
         guard !waypoints.isEmpty else { return }
+        routeToken += 1
+        mapRetryTask?.cancel()
         isPreparing = true
         prepareError = nil
 
@@ -192,6 +196,51 @@ final class RoutePlayer: ObservableObject {
         self.stats = RouteStats(totalDistance: total)
         self.publishMarkers()
         self.isPreparing = false
+
+        if profile.mode == .drive, profile.useRoadSpeedLimits, !mapDataLoaded {
+            startMapRetry()
+        }
+    }
+
+    // MARK: - Load traffic lights later
+
+    /// The map servers did not answer when the route started: keep trying every
+    /// 30 s while the route exists. When it works, the lights ahead appear on
+    /// the map and the car starts stopping at them (lights too close to brake
+    /// for safely are skipped).
+    private func startMapRetry() {
+        mapRetryTask?.cancel()
+        let token = routeToken
+        let coords = densified
+        let segmentCount = max(1, coords.count - 1)
+        mapRetryTask = Task { [weak self] in
+            for attempt in 1...10 {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                if Task.isCancelled { return }
+                guard let player = self, player.routeToken == token else { return }
+                player.mapStatus = "Ampeln: neuer Versuch \(attempt) von 10 …"
+
+                let osm = await OSMRoadData.fetch(for: coords, includeTrafficControls: true)
+                if Task.isCancelled || player.routeToken != token { return }
+
+                if osm.limits.count == segmentCount, osm.limits.contains(where: { $0 != nil }) {
+                    player.roadLimits = osm.limits
+                }
+                player.mapStatus = osm.status
+                if osm.loaded {
+                    var stops = TrafficStops.build(from: osm.controls, coords: coords, cumulative: player.cumulative)
+                    let tooClose = player.odometer + 150
+                    for i in stops.indices where stops[i].odometer < tooClose {
+                        stops[i].handled = true
+                        stops[i].willStop = false
+                    }
+                    player.trafficStops = stops
+                    player.mapDataLoaded = true
+                    player.publishMarkers()
+                    return
+                }
+            }
+        }
     }
 
     // MARK: - Map icons
@@ -284,6 +333,8 @@ final class RoutePlayer: ObservableObject {
         TrafficStops.reroll(&trafficStops)
         stats = RouteStats(totalDistance: cumulative.last ?? 0)
         trafficMarkers = []                 // the old route is gone
+        routeToken += 1
+        mapRetryTask?.cancel()
         if let last {
             simulator.startHold(at: last)
         }
@@ -797,6 +848,12 @@ private enum OSMRoadData {
     /// and an error remark – that counts as a failure, not as "no lights".
     private static func run(_ query: String, coords: [CLLocationCoordinate2D]) async -> RunResult {
         var errors: [String] = []
+        // Two rounds: a busy server often answers fine a few seconds later.
+        for round in 0..<2 {
+        if round > 0 {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            errors.removeAll()
+        }
         for server in servers {
             guard let url = URL(string: server) else { continue }
             let host = url.host ?? server
@@ -831,13 +888,19 @@ private enum OSMRoadData {
             if let parsed {
                 return .success(parsed, host: host)
             }
-            errors.append("\(host): unlesbar")
+            // Show the start of what came back, so we can see what the server sent instead.
+            let snippet = String(decoding: data.prefix(24), as: UTF8.self)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+            errors.append("\(host): unlesbar (\(snippet))")
+        }
         }
         return .failure(errors.isEmpty ? "kein Server" : errors.joined(separator: ", "))
     }
 
     private static let servers = [
         "https://overpass-api.de/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
     ]
