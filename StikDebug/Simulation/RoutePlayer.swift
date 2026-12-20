@@ -30,6 +30,17 @@ struct RouteStats {
     var mapDataMissing: Bool = false
 }
 
+/// One traffic light or stop sign, as a small icon on the map.
+struct TrafficLightMarker: Identifiable {
+    let id: Int
+    let coordinate: CLLocationCoordinate2D
+    let kind: TrafficControlKind
+    /// The light will be red when the car gets there.
+    let isRed: Bool
+    /// The car is already past it.
+    let passed: Bool
+}
+
 // MARK: - RoutePlayer
 //
 // Fixed-cadence (1 Hz wall-clock) location player.
@@ -74,6 +85,9 @@ final class RoutePlayer: ObservableObject {
     @Published private(set) var stats = RouteStats()
     @Published private(set) var currentCoordinate: CLLocationCoordinate2D?
     @Published private(set) var prepareError: String?
+    /// Traffic lights / stop signs on the route, for the little icons on the map.
+    @Published private(set) var trafficMarkers: [TrafficLightMarker] = []
+    private var markersPassedCount = -1
 
     /// True when a route is paused somewhere in the middle and can simply continue.
     var canResume: Bool {
@@ -170,7 +184,39 @@ final class RoutePlayer: ObservableObject {
         self.busStopStartTimes = [:]
         self.resetWaiting()
         self.stats = RouteStats(totalDistance: total)
+        self.publishMarkers()
         self.isPreparing = false
+    }
+
+    // MARK: - Map icons
+
+    /// Rebuilds the traffic-light icons (position, red/green, already passed).
+    private func publishMarkers() {
+        guard densified.count >= 2 else {
+            trafficMarkers = []
+            markersPassedCount = 0
+            return
+        }
+        trafficMarkers = trafficStops.enumerated().map { i, stop in
+            let (coord, _) = RouteGeometry.position(
+                at: stop.odometer, coords: densified, cumulative: cumulative)
+            return TrafficLightMarker(
+                id: i,
+                coordinate: coord,
+                kind: stop.kind,
+                isRed: stop.willStop,
+                passed: stop.odometer < odometer
+            )
+        }
+        markersPassedCount = trafficStops.filter { $0.odometer < odometer }.count
+    }
+
+    /// Only redraw the icons when the car has just passed one.
+    private func refreshMarkersIfNeeded() {
+        let passed = trafficStops.filter { $0.odometer < odometer }.count
+        if passed != markersPassedCount {
+            publishMarkers()
+        }
     }
 
     // MARK: - Playback controls
@@ -213,6 +259,7 @@ final class RoutePlayer: ObservableObject {
         TrafficStops.reroll(&trafficStops)
         currentCoordinate = nil
         stats = RouteStats(totalDistance: cumulative.last ?? 0)
+        publishMarkers()
     }
 
     /// Ends the current route but keeps the device at the last simulated position
@@ -230,6 +277,7 @@ final class RoutePlayer: ObservableObject {
         resetWaiting()
         TrafficStops.reroll(&trafficStops)
         stats = RouteStats(totalDistance: cumulative.last ?? 0)
+        trafficMarkers = []                 // the old route is gone
         if let last {
             simulator.startHold(at: last)
         }
@@ -251,6 +299,7 @@ final class RoutePlayer: ObservableObject {
             simulator.startHold(at: coord)
         }
         updateStats(speed: currentSpeed, bearing: bearing)
+        publishMarkers()
     }
 
     // MARK: - Inject bus stops (called by SimulateViewModel after GTFSService resolves)
@@ -396,6 +445,7 @@ final class RoutePlayer: ObservableObject {
             at: odometer, coords: densified, cumulative: cumulative)
         currentCoordinate = coord
         updateStats(speed: speed, bearing: bearing)
+        refreshMarkersIfNeeded()
         // GPS wobble while standing (red light, jam), fading out as the car moves.
         let wobbleStrength = 1 - speed / 2
         let sent = GPSWobble.shared.apply(to: coord, dt: tickInterval, strength: wobbleStrength)
@@ -529,6 +579,7 @@ final class RoutePlayer: ObservableObject {
         if TrafficSettingsStore.effectiveJams <= 0 {
             jamRemaining = 0
         }
+        publishMarkers()
     }
 
     // MARK: - Speed planning
@@ -809,25 +860,48 @@ private enum OSMRoadData {
         for coords: [CLLocationCoordinate2D],
         includeTrafficControls: Bool
     ) -> String? {
-        let lats = coords.map(\.latitude)
-        let lons = coords.map(\.longitude)
-        guard let minLat = lats.min(), let maxLat = lats.max(),
-              let minLon = lons.min(), let maxLon = lons.max() else { return nil }
-        let pad = 0.002
-        let bbox = "\(minLat - pad),\(minLon - pad),\(maxLat + pad),\(maxLon + pad)"
+        // Only ask for things in a narrow strip along the route ("around" a line),
+        // not the whole rectangle around it: a big rectangle over a city is so
+        // much data that the server often gives up, and then there are no lights.
+        let line = sampledLine(coords)
+        guard !line.isEmpty else { return nil }
         let controls = includeTrafficControls ? """
-          node(\(bbox))[highway=traffic_signals];
-          node(\(bbox))[highway=stop];
+          node(around:20,\(line))[highway=traffic_signals];
+          node(around:20,\(line))[highway=stop];
         """ : ""
         return """
-        [out:json][timeout:20];
+        [out:json][timeout:25];
         (
-          way(\(bbox))[highway][maxspeed];
-          way(\(bbox))[highway]["maxspeed:forward"];
         \(controls)
+          way(around:30,\(line))[highway][maxspeed];
+          way(around:30,\(line))[highway]["maxspeed:forward"];
         );
         out geom;
         """
+    }
+
+    /// Route points about every 30 m (at most ~800), as "lat,lon,lat,lon,…".
+    private static func sampledLine(_ coords: [CLLocationCoordinate2D]) -> String {
+        guard let first = coords.first else { return "" }
+        let cumulative = RouteGeometry.cumulativeDistances(coords)
+        let total = cumulative.last ?? 0
+        let spacing = max(30, total / 800)
+
+        var picked = [first]
+        var nextMark = spacing
+        for (i, c) in coords.enumerated() where i > 0 {
+            if cumulative[i] >= nextMark {
+                picked.append(c)
+                nextMark = cumulative[i] + spacing
+            }
+        }
+        if let last = coords.last, let p = picked.last,
+           p.latitude != last.latitude || p.longitude != last.longitude {
+            picked.append(last)
+        }
+        return picked
+            .map { String(format: "%.6f,%.6f", $0.latitude, $0.longitude) }
+            .joined(separator: ",")
     }
 
     private static func parseOSMSpeed(_ raw: String) -> CLLocationSpeed? {

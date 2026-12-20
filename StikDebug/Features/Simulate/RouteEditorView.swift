@@ -99,6 +99,12 @@ struct RouteEditorView: View {
                     MapPolyline(poly)
                         .stroke(.blue, lineWidth: 6)
                 }
+
+                ForEach(vm.trafficMarkers) { marker in
+                    Annotation("", coordinate: marker.coordinate) {
+                        TrafficLightIcon(marker: marker)
+                    }
+                }
             }
             .mapStyle(.standard)
             .onTapGesture { screenPoint in
@@ -290,5 +296,53 @@ struct SaveRouteSheet: View {
 struct SimulateView: View {
     var body: some View {
         RouteEditorView()
+    }
+}
+
+// MARK: - Traffic light icon on the map
+
+/// Small traffic light (or stop sign) on the route. The lit lamp shows whether
+/// the light will be red or green when the car gets there; passed ones fade out.
+struct TrafficLightIcon: View {
+    let marker: TrafficLightMarker
+
+    var body: some View {
+        Group {
+            switch marker.kind {
+            case .signal:
+                VStack(spacing: 1.5) {
+                    lamp(.red, lit: marker.isRed)
+                    lamp(.yellow, lit: false)
+                    lamp(.green, lit: !marker.isRed)
+                }
+                .padding(.vertical, 2.5)
+                .padding(.horizontal, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.black.opacity(0.85))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3)
+                        .stroke(.white, lineWidth: 1)
+                )
+            case .stopSign:
+                Image(systemName: "octagon.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.red)
+                    .overlay(
+                        Image(systemName: "octagon")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white)
+                    )
+            }
+        }
+        .opacity(marker.passed ? 0.35 : 1)
+        .allowsHitTesting(false)
+    }
+
+    private func lamp(_ color: Color, lit: Bool) -> some View {
+        Circle()
+            .fill(lit ? color : color.opacity(0.2))
+            .frame(width: 5, height: 5)
     }
 }

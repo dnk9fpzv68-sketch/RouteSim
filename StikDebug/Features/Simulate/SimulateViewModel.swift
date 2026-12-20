@@ -83,6 +83,7 @@ final class SimulateViewModel: ObservableObject {
     @Published var isPreparing: Bool = false
     @Published var stats: RouteStats = RouteStats()
     @Published var currentCoordinate: CLLocationCoordinate2D?
+    @Published var trafficMarkers: [TrafficLightMarker] = []
 
     // MARK: - File import
     @Published var showFilePicker = false
@@ -121,6 +122,7 @@ final class SimulateViewModel: ObservableObject {
         player.$isPreparing.assign(to: &$isPreparing)
         player.$stats.assign(to: &$stats)
         player.$currentCoordinate.assign(to: &$currentCoordinate)
+        player.$trafficMarkers.assign(to: &$trafficMarkers)
 
         player.onRouteFinished = { [weak self] in
             self?.selectedMode = .standstill
